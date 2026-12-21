@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>CompanionsMod</AssemblyName>
+    <RootNamespace>CompanionsMod</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <VSPath Condition="'$(VSPath)' == ''">$(APPDATA)\Vintagestory</VSPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="VintagestoryAPI"><HintPath>$(VSPath)\VintagestoryAPI.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VSSurvivalMod"><HintPath>$(VSPath)\Mods\VSSurvivalMod.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VSEssentials"><HintPath>$(VSPath)\Mods\VSEssentials.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="0Harmony"><HintPath>$(VSPath)\Lib\0Harmony.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="cairo-sharp"><HintPath>$(VSPath)\Lib\cairo-sharp.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="protobuf-net"><HintPath>$(VSPath)\Lib\protobuf-net.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Newtonsoft.Json"><HintPath>$(VSPath)\Lib\Newtonsoft.Json.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+
+
+  <!-- Empaqueta el mod en release/ y genera el zip -->
+  <Target Name="Package" AfterTargets="Build">
+    <ItemGroup>
+      <AssetFiles Include="assets\**\*.*" />
+    </ItemGroup>
+    <RemoveDir Directories="$(MSBuildProjectDirectory)\release" />
+    <Copy SourceFiles="@(AssetFiles)" DestinationFiles="@(AssetFiles->'release\assets\%(RecursiveDir)%(Filename)%(Extension)')" />
+    <Copy SourceFiles="modinfo.json" DestinationFolder="release" />
+    <Copy SourceFiles="$(OutDir)CompanionsMod.dll" DestinationFolder="release" />
+    <ZipDirectory SourceDirectory="release" DestinationFile="$(MSBuildProjectDirectory)\companionsmod_0.12.68-dev.5_CombatNoRouteRelease_Test1.zip" Overwrite="true" />
+  </Target>
+</Project>

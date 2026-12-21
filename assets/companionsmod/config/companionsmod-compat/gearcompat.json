@@ -1,0 +1,53 @@
+{
+  "_readme": [
+    "GearCompat: compatibilidad de armas, arcos/ballestas, munición, herramientas y armaduras de otros mods.",
+    "Otros mods pueden distribuir únicamente un JSON en assets/<dominio>/config/companionsmod-compat/.",
+    "match/exclude aceptan códigos como dominio:ruta y comodines '*'. Sin dominio, el patrón se compara con la ruta.",
+    "Las reglas no se aplican a objetos de los dominios vanilla 'game' o 'survival'. Tampoco sustituyen datos nativos ya presentes.",
+    "priority opcional: -1000..1000. Mayor prioridad gana; después gana el patrón más específico. Los empates se resuelven por origen y orden estable.",
+    "bows: ammo identifica el tipo de munición (por defecto 'arrow'); damage y damageTier solo completan datos ausentes en arcos externos.",
+    "arrows: ammo debe coincidir con bows.ammo; entityCode puede usar {domain}, {path} y variantes como {material}; damage y breakChance completan datos ausentes.",
+    "armor: slot=head|body|legs; protection={relative,flat,tier,highResist}; solo se usa cuando el objeto externo no aporta protectionModifiers.",
+    "tools: tool es un EnumTool (Axe, Knife, Scythe, Shovel, Pickaxe, etc.); toolTier opcional (0..10) completa el tier si falta el dato nativo.",
+    "weapons: attackPower es obligatorio si el arma externa no tiene poder nativo; tool opcional define el tipo/sonido; damageTier y toolTier completan tiers ausentes.",
+    "Rangos: damage/attackPower 0..1000 (attackPower debe superar 0.5); breakChance 0..1; tiers 0..10; protection.relative 0..1 y protection.flat 0..100.",
+    "El JSON no inventa velocidades de minería: las herramientas externas necesitan seguir declarando sus miningSpeeds/materiales en sus propios assets.",
+    "Los proyectiles externos deben existir como EntityType y su entidad debe implementar IProjectile.",
+    "bags: slots (1..128) es obligatorio y solo se usa si la mochila externa no declara attributes.backpack.quantitySlots. Las mochilas con ese atributo ya funcionan sin regla.",
+    "Mochilas: las vanilla aportan como máximo 8 ranuras cada una; las de otros mods pueden aportar las que declaren, hasta 128 entre todas las equipadas.",
+    "Para diagnosticar el objeto sostenido: /companions compat."
+  ],
+  "enabled": true,
+  "bows": [],
+  "arrows": [],
+  "armor": [],
+  "tools": [],
+  "weapons": [],
+  "bags": [],
+  "_examples": {
+    "bows": [
+      { "match": ["examplemod:crossbow-*"], "ammo": "bolt", "damage": 6.0, "damageTier": 2 },
+      { "match": ["examplemod:longbow-*"], "ammo": "arrow", "damage": 5.0, "damageTier": 2, "priority": 10 }
+    ],
+    "arrows": [
+      { "match": ["examplemod:bolt-*"], "ammo": "bolt", "entityCode": "examplemod:bolt-{material}", "damage": 1.5, "breakChance": 0.3 }
+    ],
+    "armor": [
+      { "match": ["examplemod:helmet-*"], "slot": "head", "protection": { "relative": 0.7, "flat": 0.6, "tier": 3, "highResist": false } },
+      { "match": ["examplemod:cuirass-*"], "slot": "body" },
+      { "match": ["examplemod:greaves-*"], "slot": "legs" }
+    ],
+    "tools": [
+      { "match": ["examplemod:woodcutter-*"], "tool": "Axe", "toolTier": 2 },
+      { "match": ["examplemod:stone-shovel-*"], "tool": "Shovel", "toolTier": 1 }
+    ],
+    "weapons": [
+      { "match": ["examplemod:greatsword-*"], "attackPower": 6.5, "damageTier": 2, "tool": "Sword" },
+      { "match": ["examplemod:lance-*"], "attackPower": 5.0, "damageTier": 2, "tool": "Spear" }
+    ],
+    "bags": [
+      { "match": ["examplemod:rucksack-*"], "slots": 16 },
+      { "match": ["examplemod:satchel-*"], "exclude": ["examplemod:satchel-broken"], "slots": 6 }
+    ]
+  }
+}

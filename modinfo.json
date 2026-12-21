@@ -1,0 +1,17 @@
+{
+  "type": "code",
+  "modid": "companionsmod",
+  "name": "Companions",
+  "authors": [
+    "Nilsson"
+  ],
+  "description": "Companions with shared neural decision learning, persistent personal memories, context-aware dialogue, improved escort equipment behavior, learned melee approach selection, bow aiming, stable target retaliation and bounded environment-aware combat tactics.",
+  "version": "0.12.68-dev.5",
+  "side": "Universal",
+  "requiredOnClient": true,
+  "requiredOnServer": true,
+  "dependencies": {
+    "game": "",
+    "survival": ""
+  }
+}

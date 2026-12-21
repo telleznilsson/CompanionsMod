@@ -1,0 +1,66 @@
+{
+  "_readme": [
+    "Enemigos de otros mods para los acompañantes. Lo que aparezca en 'hostile' cuenta como enemigo: el guardián lo ataca, el resto huye, y el mob puede elegir al acompañante como objetivo.",
+    "Este archivo se lee junto con cualquier assets/<dominio>/config/companionsmod-hostiles/*.json de otros mods.",
+    "match/exclude: códigos de entidad con '*' como comodín. 'dominio:ruta' limita a un mod; sin dominio vale para cualquiera. El dominio es el nombre de la carpeta dentro de assets/ del mod.",
+    "neverHostile: nunca se tratan como enemigos, aunque coincidan con una regla o con la lista vanilla (drifter, locust, bowtorn, shiver, wolf, hyena, bear).",
+    "Para ver qué entidades quedan como hostiles: /companions hostiles <texto>, por ejemplo /companions hostiles eldritchmonsters.",
+    "retaliatoryWhenAttacked: estas entidades son neutrales por defecto; solo el compañero que recibe daño de una de ellas la considera hostil durante 45 s desde el último golpe."
+  ],
+  "enabled": true,
+  "hostile": [
+    {
+      "_mod": "Fantasy Creatures Reborn 0.8.3 (dominio fantasycreatures): todos atacan al jugador; dragon-flying solo huye.",
+      "match": [
+        "fantasycreatures:cavegoblin-*",
+        "fantasycreatures:surfacegoblin-*",
+        "fantasycreatures:lonehuntergoblin-*",
+        "fantasycreatures:ork-*",
+        "fantasycreatures:skeleton-*",
+        "fantasycreatures:surface_skeleton-*",
+        "fantasycreatures:skeletonblkgrd-*",
+        "fantasycreatures:slime-*",
+        "fantasycreatures:treant-*",
+        "fantasycreatures:ent-shepherd-*",
+        "fantasycreatures:dragon-*"
+      ],
+      "exclude": [
+        "fantasycreatures:dragon-flying-*"
+      ]
+    },
+    {
+      "_mod": "DST NPC additions 1.1.6 (dominio dstnpc): facciones etiquetadas como hostiles. Los caballeros errantes son aliados.",
+      "match": [
+        "dstnpc:bandit-*",
+        "dstnpc:barbarian-*"
+      ]
+    },
+    {
+      "_mod": "Eldritch Monsters 2.8.0 (dominio eldritchmonsters): hollow, stalker, widow alpha, unstable y wraith.",
+      "match": [
+        "eldritchmonsters:monster*",
+        "eldritchmonsters:stalkerundergroundwidowalpha-*"
+      ]
+    }
+  ],
+  "neverHostile": [
+    "dstnpc:knighterrant-*",
+    "fantasycreatures:dragon-flying-*",
+    "eldritchmonsters:neutral*",
+    "eldritchmonsters:passivepet*",
+    "eldritchmonsters:energyball*",
+    "eldritchmonsters:stalkerweb*"
+  ],
+  "_optional": {
+    "_nota": "Copia estas reglas dentro de 'hostile' si las quieres. No están activas.",
+    "barbarianbear": {
+      "_mod": "DST: el oso de los bárbaros. Su IA solo apunta a caballeros, bandidos, cazadores furtivos y animales, no al jugador; por eso no está activo.",
+      "match": [
+        "dstnpc:barbarianbear-*"
+      ]
+    }
+  },
+  "retaliatoryWhenAttacked": [
+    "dstnpc:poacher-*"
+  ]
+}
