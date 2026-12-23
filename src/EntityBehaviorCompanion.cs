@@ -300,18 +300,6 @@ namespace CompanionsMod
                 ? damage : 0f;
         }
 
-        internal long GetRecentCombatAttackerLastHitMs(Entity candidate)
-        {
-            if (!IsRecentCombatAttacker(candidate)
-                || !recentCombatAttackerUntilMs.TryGetValue(candidate.EntityId, out long untilMs))
-                return 0L;
-            // La fecha del último impacto está codificada por el vencimiento móvil de
-            // la misma memoria de 20 s; no hace falta introducir otra tabla persistente.
-            // El tiempo transcurrido puede ser cero al iniciar un mundo nuevo; usar
-            // 1 como mínimo evita confundir ese impacto válido con "sin fecha".
-            return Math.Max(1L, untilMs - RecentCombatAttackerMemoryMs);
-        }
-
         // True solo si ese objetivo sigue siendo su combate o amenaza inmediata.
         internal bool IsCombatTarget(Entity target) => worker?.IsCombatTarget(target) == true;
         internal long CompanionEntityId => entity.EntityId;

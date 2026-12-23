@@ -223,177 +223,206 @@ namespace CompanionsMod
             return FindBowSlot()?.Itemstack != null && FindArrowSlot()?.Itemstack != null;
         }
 
-        BlockPos GetCombatPathGuardCenter(bool stormDefense, bool damageResponse, bool escort)
+        void ClearCombatNavigationOwnership()
         {
-            // Debe coincidir con el contexto que usa TryFight al seleccionar el objetivo:
-            // daño recibido, Escolta, tormenta y excursión de desollado son burbujas locales,
-            // no rutas restringidas al centro de patrulla del Guardia.
-            if (stormDefense || damageResponse || escort
-                || !IsGuardWorkProfile() || IsGuardSkinExcursionActive()) return null;
-            return PatrolCenter();
+            combatNavigationTargetEntityId = 0L;
+            combatNavigationTargetPosition = null;
+            combatNavigationStand = null;
+            combatNavigationTargetInWater = false;
+            combatNavigationAllowsWaterTraversal = false;
+            combatNavigationContainsWaterSteps = false;
         }
 
-        void CacheTemporarilyUnengageableCombatTarget(Entity target, long retryMs,
-            BlockPos guardCenter)
+        void MarkCombatNavigationOwnership(long targetEntityId, bool allowWaterTraversal)
+        {
+            if (targetEntityId == 0L || !allowWaterTraversal || !navigating
+                || path == null || pathIdx < 0 || pathIdx >= path.Count || navTarget == null
+                || waterEscapeRouteActive || waterExitSearchActive
+                || coordinatedTaskOwner == AutonomyIntent.WaterEscape) return;
+
+            Entity target = sapi?.World?.GetEntityById(targetEntityId);
+            if (target == null || !target.Alive || !IsHostile(target)
+                || target.Pos.Dimension != entity.Pos.Dimension) return;
+
+            bool containsWater = false;
+            for (int i = Math.Max(0, pathIdx); i < path.Count; i++)
+            {
+                PathStep step = path[i];
+                if (step.Water || step.WaterTransition)
+                {
+                    containsWater = true;
+                    break;
+                }
+            }
+
+            combatNavigationTargetEntityId = targetEntityId;
+            combatNavigationTargetPosition = target.Pos.XYZ.Clone();
+            combatNavigationStand = navTarget.Clone();
+            combatNavigationTargetInWater = IsEntityInSwimmableWater(target);
+            combatNavigationAllowsWaterTraversal = navAllowWaterTraversal;
+            combatNavigationContainsWaterSteps = containsWater;
+        }
+
+        bool TryPreserveActiveCombatNavigationDuringValidation(string reason, long requiredTargetEntityId = 0L)
+        {
+            // Solo conserva una ruta que el A* compartido ya entregó al seguidor para
+            // un objetivo concreto. No confunde una ruta de trabajo, huida o WaterEscape
+            // con una aproximación de combate.
+            if (!fighting || !navigating || path == null || pathIdx < 0 || pathIdx >= path.Count
+                || navTarget == null || combatNavigationTargetEntityId == 0L
+                || !combatNavigationAllowsWaterTraversal || !navAllowWaterTraversal
+                || waterEscapeRouteActive || waterExitSearchActive
+                || coordinatedTaskOwner == AutonomyIntent.WaterEscape
+                || guardThreatRetreating || fleeing || retreating) return false;
+
+            long targetId = combatNavigationTargetEntityId;
+            if (requiredTargetEntityId != 0L && targetId != requiredTargetEntityId) return false;
+
+            Entity target = sapi?.World?.GetEntityById(targetId);
+            if (target == null || !target.Alive || !IsHostile(target)
+                || target.Pos.Dimension != entity.Pos.Dimension
+                || combatNavigationTargetPosition == null || combatNavigationStand == null
+                || navTarget.DistanceTo(combatNavigationStand) > 0.45d
+                || combatNavigationTargetPosition.DistanceTo(target.Pos.XYZ)
+                    > CombatActiveMeleeRouteTargetDriftDistance
+                || combatNavigationTargetInWater != IsEntityInSwimmableWater(target))
+            {
+                LogCd("combat-nav-owner-invalid", 4f,
+                    "la ruta A* retenida ya no corresponde a un objetivo/estado acuático válido; permitiré revalidar desde la posición actual");
+                return false;
+            }
+
+            BlockPos guardCenter = IsGuardWorkProfile() && !IsGuardSkinExcursionActive()
+                ? PatrolCenter() : null;
+            if (guardCenter != null && !InsideGuardRadius(target.Pos.XYZ, guardCenter)) return false;
+
+            ResetCombatZoneNoPathGrace();
+            RecordAutonomyIntent(AutonomyIntent.Combat);
+            LogCd("combat-nav-owner-preserved-" + targetId, 4f,
+                "conservo la ruta A* ya validada hacia el mismo objetivo durante la revalidación; grafo mixto tierra/agua habilitado="
+                + combatNavigationAllowsWaterTraversal + "; pasos acuáticos=" + combatNavigationContainsWaterSteps
+                + "; motivo=" + (reason ?? "validación incremental"));
+            return true;
+        }
+
+        // Guardia en retirada: su ruta compartida pertenece a la evasión táctica, no a
+        // una aproximación de ataque sin ruta. No la cancela la pérdida momentánea del mob
+        // en el escaneo local mientras el seguidor aún está avanzando.
+        bool PreserveActiveGuardThreatRetreatRoute(string reason)
+        {
+            if (comp?.Role != CompanionRole.Guardian || !guardThreatRetreating || !navigating)
+                return false;
+            if (comp.IsHired && coordinatedTaskOwner != AutonomyIntent.Combat) return false;
+
+            RecordAutonomyIntent(AutonomyIntent.Combat);
+            LogCd("guard-threat-retreat-route-preserved", 4f,
+                "conservo la ruta de retirada táctica ya activa; no la confundo con una búsqueda de ataque sin ruta: "
+                + (reason ?? "retirada vigente"));
+            return true;
+        }
+
+        // La presencia de un hostil no equivale a una ruta de ataque. La ventana solo
+        // retiene Combat brevemente; al agotarse cede el turno y permite reintentar A*.
+        bool HoldCombatForUnreachableThreat(string reason, string logKey, bool wakeOnClaim = false,
+            bool stopNavigation = true, bool clearHeld = true, bool preserveWorkState = false,
+            long threatEntityId = 0L)
+        {
+            // WaterEscape usa el mismo ejecutor, pero conserva la prioridad de salida.
+            if (waterEscapeRouteActive || waterExitSearchActive
+                || coordinatedTaskOwner == AutonomyIntent.WaterEscape) return false;
+
+            long nowMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
+            if (combatZoneNoPathThreatEntityId != threatEntityId
+                && (combatZoneNoPathGraceActive || nowMs < combatZoneRetryAtMs))
+                ResetCombatZoneNoPathGrace();
+            combatZoneNoPathThreatEntityId = threatEntityId;
+            if (nowMs < combatZoneRetryAtMs) return false;
+
+            if (sleeping && !wakeOnClaim)
+            {
+                LogCd(logKey + "-sleep", 20f,
+                    "sigo dormido: hay una amenaza sin ruta de ataque confirmada; no despertaré para perseguirla a ciegas");
+                return false;
+            }
+
+            bool firstNoPathTick = !combatZoneNoPathGraceActive;
+            if (firstNoPathTick)
+            {
+                combatZoneNoPathGraceActive = true;
+                combatZoneNoPathSinceMs = nowMs;
+            }
+
+            long elapsed = nowMs - combatZoneNoPathSinceMs;
+            if (elapsed >= 0L && elapsed < 2500L && comp?.IsHired == true
+                && TaskCoordinatorTryClaim(AutonomyIntent.Combat, reason))
+            {
+                bool navigationAlreadyStopped = false;
+                if (!fighting)
+                {
+                    fighting = true;
+                    if (sleeping && wakeOnClaim) WakeUp();
+                    if (!preserveWorkState && job == Job.Skin && skinTarget != null)
+                    {
+                        SetHeld(null);
+                        StopNav();
+                        navigationAlreadyStopped = true;
+                        LogCd(logKey + "-suspend-skin", 5f,
+                            "pauso el desollado durante la revalidación defensiva; conservaré cadáver y progreso");
+                    }
+                    else if (!preserveWorkState && job != Job.None)
+                    {
+                        ResetJob();
+                        navigationAlreadyStopped = true;
+                    }
+                    if (wakeOnClaim) MaintainOffhandItem();
+                }
+
+                CancelBowDraw();
+                if (clearHeld) SetHeld(null);
+                if (stopNavigation && firstNoPathTick && !navigationAlreadyStopped) StopNav();
+                RecordAutonomyIntent(AutonomyIntent.Combat);
+                LogCd(logKey, 1f,
+                    "hay hostiles presentes, pero todavía no hay una ruta A* de ataque validada; revalido durante una ventana limitada");
+                return true;
+            }
+
+            combatZoneRetryAtMs = nowMs + 8000L;
+            combatZoneNoPathGraceActive = false;
+            combatZoneNoPathSinceMs = 0L;
+            LogCd("combat-no-route-release", 2f,
+                "libero temporalmente Combat: no hay una ruta de ataque validada; volveré a comprobar los hostiles tras el enfriamiento");
+            return false;
+        }
+
+        void ResetCombatZoneNoPathGrace()
+        {
+            combatZoneNoPathGraceActive = false;
+            combatZoneNoPathSinceMs = 0L;
+            combatZoneRetryAtMs = 0L;
+            combatZoneNoPathThreatEntityId = 0L;
+        }
+
+        void CacheTemporarilyUnengageableCombatTarget(Entity target, long retryMs)
         {
             if (target == null) return;
             long nowMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
-            bool hasPreviousEntry = combatPathCache.TryGetValue(target.EntityId,
-                out CombatPathCacheEntry previous);
-            bool hasPrevious = hasPreviousEntry && CombatPathContextMatches(previous, guardCenter);
+            BlockPos guardCenter = comp != null && comp.Role == CompanionRole.Guardian
+                && comp.GuardianMode == CompanionGuardianMode.Guard && comp.Order == CompanionOrder.Work
+                && !IsGuardSkinExcursionActive() ? PatrolCenter() : null;
+            combatPathCache.TryGetValue(target.EntityId, out CombatPathCacheEntry previous);
             combatPathCache[target.EntityId] = new CombatPathCacheEntry
             {
                 Safe = false,
                 TargetPosition = target.Pos.XYZ.Clone(),
+                TargetInWater = IsEntityInSwimmableWater(target),
                 RadiusConstrained = guardCenter != null,
                 RadiusCenterX = guardCenter?.X ?? 0,
                 RadiusCenterY = guardCenter?.Y ?? 0,
                 RadiusCenterZ = guardCenter?.Z ?? 0,
                 GuardRadius = guardCenter != null ? comp.GuardianRadius : 0f,
-                FailureCount = hasPrevious ? Math.Max(1, previous.FailureCount) : 1,
-                RetryAtMs = nowMs + retryMs,
-                // La validación A* depende del contexto de patrulla; el aplazamiento
-                // de arco pertenece al EntityId y se conserva aun si cambió ese contexto.
-                BowFallbackRetryAtMs = hasPreviousEntry ? previous.BowFallbackRetryAtMs : 0L,
-                BowFallbackTargetPosition = hasPreviousEntry ? previous.BowFallbackTargetPosition : null,
-                BowFallbackHoldWhenLineOfSight = hasPreviousEntry && previous.BowFallbackHoldWhenLineOfSight
+                FailureCount = Math.Max(1, previous.FailureCount),
+                RetryAtMs = nowMs + retryMs
             };
-        }
-
-        // Una trayectoria balística imposible sigue permitiendo melee solo en el
-        // margen corto. En cambio, no encontrar una posición de tiro por paredes,
-        // techo o desnivel permite solicitar una ruta A* terrestre moderada.
-        const double CombatBowMeleeFallbackMaxDistance = 7.0d;
-        const double CombatBowMeleeFallbackMaxRouteLength = 15.0d;
-        const double CombatBowNoStandApproachMaxDistance = 18.0d;
-        const double CombatBowNoStandApproachMaxRouteLength = 28.0d;
-
-        void CacheBowMeleeFallback(Entity target, long retryMs, BlockPos guardCenter = null,
-            bool holdWhenLineOfSight = false)
-        {
-            if (target == null || !target.Alive || target.Pos == null) return;
-            long nowMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
-            combatPathCache.TryGetValue(target.EntityId, out CombatPathCacheEntry cached);
-            if (!CombatPathContextMatches(cached, guardCenter)) cached = default;
-            cached.RadiusConstrained = guardCenter != null;
-            cached.RadiusCenterX = guardCenter?.X ?? 0;
-            cached.RadiusCenterY = guardCenter?.Y ?? 0;
-            cached.RadiusCenterZ = guardCenter?.Z ?? 0;
-            cached.GuardRadius = guardCenter != null ? comp.GuardianRadius : 0f;
-            cached.BowFallbackRetryAtMs = nowMs + Math.Max(1000L, retryMs);
-            cached.BowFallbackTargetPosition = target.Pos.XYZ.Clone();
-            cached.BowFallbackHoldWhenLineOfSight = holdWhenLineOfSight;
-            combatPathCache[target.EntityId] = cached;
-        }
-
-        void CacheUnusableBowShot(Entity target, BlockPos guardCenter, string failureReason)
-        {
-            if (target == null || !target.Alive || target.Pos == null || entity?.Pos == null) return;
-            double bodyDistance = CombatMeleeBodyDistance(target,
-                entity.Pos.XYZ.DistanceTo(target.Pos.XYZ));
-            bool flyingTarget = IsFlyingCombatTarget(target);
-            bool flyingMeleeReachable = !flyingTarget
-                || IsMeleeReachableCombatTarget(target, entity.Pos.XYZ.DistanceTo(target.Pos.XYZ));
-            if (flyingTarget && !flyingMeleeReachable)
-            {
-                bowMeleeFallbackTargetEntityId = 0L;
-                CacheTemporarilyUnengageableCombatTarget(target, 6500L, guardCenter);
-                CacheBowMeleeFallback(target, 6500L, guardCenter, holdWhenLineOfSight: true);
-                if (IsCurrentCombatTarget(target))
-                    TraceCombatTargetLost(failureReason + "; volador fuera del alcance melee; aplazo el objetivo");
-                LogCd("combat-bow-shot-unusable-flying-" + target.EntityId, 8f,
-                    failureReason + "; el volador no es alcanzable por melee; no repetiré el disparo hasta revalidar");
-                return;
-            }
-            CacheBowMeleeFallback(target, 6500L, guardCenter, holdWhenLineOfSight: true);
-            if (bodyDistance > CombatBowMeleeFallbackMaxDistance)
-            {
-                // Una flecha que el motor no puede resolver no debe transformar una
-                // amenaza lejana en una persecución melee. Solo se reintenta el arco.
-                bowMeleeFallbackTargetEntityId = 0L;
-                if (IsCurrentCombatTarget(target))
-                    TraceCombatTargetLost(failureReason + "; fuera del alcance melee razonable; aplazo el objetivo");
-                LogCd("combat-bow-shot-unusable-deferred-" + target.EntityId, 8f,
-                    failureReason + "; distancia corporal=" + bodyDistance.ToString("0.0")
-                    + "; no perseguiré con melee ni repetiré el tensado hasta reintentar");
-            }
-            else
-            {
-                // A corta distancia se permite pasar a melee, pero la selección debe
-                // volver a validar una aproximación A* antes de equipar/atacar.
-                bowMeleeFallbackTargetEntityId = target.EntityId;
-                LogCd("combat-bow-shot-unusable-melee-" + target.EntityId, 8f,
-                    failureReason + "; el objetivo está cerca; usaré melee solo tras validar A*");
-            }
-        }
-
-        void ClearBowMeleeFallback(Entity target)
-        {
-            if (target == null || !combatPathCache.TryGetValue(target.EntityId,
-                out CombatPathCacheEntry cached)) return;
-            if (cached.BowFallbackRetryAtMs == 0L && cached.BowFallbackTargetPosition == null
-                && !cached.BowFallbackHoldWhenLineOfSight) return;
-            cached.BowFallbackRetryAtMs = 0L;
-            cached.BowFallbackTargetPosition = null;
-            cached.BowFallbackHoldWhenLineOfSight = false;
-            combatPathCache[target.EntityId] = cached;
-        }
-
-        bool IsDistantBowMeleeFallbackDeferred(Entity target, BlockPos guardCenter = null)
-        {
-            if (target == null || target.Pos == null
-                || !combatPathCache.TryGetValue(target.EntityId, out CombatPathCacheEntry cached)
-                || !CombatPathContextMatches(cached, guardCenter))
-                return false;
-            long nowMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
-            if (cached.BowFallbackRetryAtMs <= nowMs || cached.BowFallbackTargetPosition == null)
-                return false;
-            if (cached.BowFallbackTargetPosition.DistanceTo(target.Pos.XYZ) > 3.0d)
-                return false;
-            double bodyDistance = CombatMeleeBodyDistance(target,
-                entity?.Pos?.XYZ?.DistanceTo(target.Pos.XYZ) ?? double.MaxValue);
-            double maxDistance = cached.BowFallbackHoldWhenLineOfSight
-                ? CombatBowMeleeFallbackMaxDistance
-                : CombatBowNoStandApproachMaxDistance;
-            return bodyDistance > maxDistance;
-        }
-
-        bool IsBowMeleeFallbackHoldActive(Entity target, BlockPos guardCenter)
-        {
-            if (target == null || target.Pos == null
-                || !combatPathCache.TryGetValue(target.EntityId, out CombatPathCacheEntry cached))
-                return false;
-            if (!CombatPathContextMatches(cached, guardCenter)
-                || !cached.BowFallbackHoldWhenLineOfSight
-                || cached.BowFallbackRetryAtMs <= (sapi?.World?.ElapsedMilliseconds ?? 0L)
-                || cached.BowFallbackTargetPosition == null)
-                return false;
-            // La solución balística imposible pertenece a esta posición aproximada del
-            // objetivo. Un desplazamiento mayor permite volver a evaluar el proyectil.
-            return cached.BowFallbackTargetPosition.DistanceTo(target.Pos.XYZ) <= 3.0d;
-        }
-
-        double GetCombatRouteLength(Vec3d origin, List<PathStep> route)
-        {
-            if (origin == null || route == null) return double.MaxValue;
-            if (route.Count == 0) return 0d;
-            Vec3d previous = origin;
-            double length = 0d;
-            foreach (PathStep step in route)
-            {
-                if (step.Target == null) continue;
-                if (step.Kind == StepKind.Leap && step.LeapFrom != null)
-                {
-                    length += previous.DistanceTo(step.LeapFrom);
-                    length += step.LeapFrom.DistanceTo(step.Target);
-                }
-                else
-                {
-                    length += previous.DistanceTo(step.Target);
-                }
-                previous = step.Target;
-            }
-            return length;
         }
     }
 }

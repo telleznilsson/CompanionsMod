@@ -51,6 +51,68 @@ namespace CompanionsMod
         long preservationNextProbeAtMs;
         long preservationNextHelpNoticeAtMs;
 
+        bool ShouldContinueAquaticMeleeCombat()
+        {
+            if (comp?.IsHired != true || entity?.Pos == null || sapi?.World == null
+                || !fighting || retreating || fleeing || damageResponseFleeActive
+                || combatDiagnosticTargetEntityId == 0L || HasCombatBowAndAmmo()) return false;
+
+            Entity target = sapi.World.GetEntityById(combatDiagnosticTargetEntityId);
+            if (target == null || !target.Alive || !IsHostile(target)
+                || target.Pos.Dimension != entity.Pos.Dimension
+                || !IsEntityInSwimmableWater(target))
+            {
+                aquaticCombatOpportunityTargetEntityId = 0L;
+                aquaticCombatOpportunityUntilMs = 0L;
+                return false;
+            }
+
+            // No permitir que una amenaza acuática meramente visible convierta una
+            // emergencia sin ruta de ataque en una inmersión indefinida. Se concede
+            // una ventana breve para que el selector inicial valide A*; después solo
+            // una ruta positiva o una navegación de combate ya activa puede mantener
+            // suspendida la salida de emergencia.
+            if (FindWeaponSlot()?.Itemstack == null)
+            {
+                aquaticCombatOpportunityTargetEntityId = 0L;
+                aquaticCombatOpportunityUntilMs = 0L;
+                return false;
+            }
+            if (combatPathCache.TryGetValue(target.EntityId, out CombatPathCacheEntry cached))
+            {
+                if (!cached.TargetInWater)
+                {
+                    combatPathCache.Remove(target.EntityId);
+                    ClearCombatTargetPathFailure(target);
+                }
+                else
+                {
+                    aquaticCombatOpportunityTargetEntityId = 0L;
+                    aquaticCombatOpportunityUntilMs = 0L;
+                    if (!cached.Safe || cached.Stand == null || cached.TargetPosition == null
+                        || cached.TargetPosition.DistanceTo(target.Pos.XYZ) > CombatActiveMeleeRouteTargetDriftDistance)
+                        return false;
+                    BlockPos guardCenter = IsGuardWorkProfile() ? PatrolCenter() : null;
+                    return CombatPathContextMatches(cached, guardCenter);
+                }
+            }
+            if (navigating && navAllowWaterTraversal && path != null && pathIdx < path.Count
+                && combatDiagnosticTargetEntityId == target.EntityId)
+            {
+                aquaticCombatOpportunityTargetEntityId = 0L;
+                aquaticCombatOpportunityUntilMs = 0L;
+                return true;
+            }
+
+            long nowMs = sapi.World.ElapsedMilliseconds;
+            if (aquaticCombatOpportunityTargetEntityId != target.EntityId)
+            {
+                aquaticCombatOpportunityTargetEntityId = target.EntityId;
+                aquaticCombatOpportunityUntilMs = nowMs + 3500L;
+            }
+            return nowMs <= aquaticCombatOpportunityUntilMs;
+        }
+
         /// <summary>
         /// Punto único de decisión para las acciones de supervivencia. Los métodos
         /// especializados conservan sus reglas y ejecuciones; este motor define el
@@ -62,11 +124,42 @@ namespace CompanionsMod
             switch (phase)
             {
                 case SurvivalMotorPhase.Water:
+                {
                     EnsurePreservationStateLoaded();
-                    if (entity.Swimming || entity.FeetInLiquid)
+                    bool shallowWading = IsShallowWadingContact(dt);
+                    bool shallowCombatRoute = shallowWading && HasActiveShallowWadingRoute();
+                    bool hasWaterContact = entity.Swimming || entity.FeetInLiquid;
+                    // Swimming puede persistir brevemente en una lámina de un bloque;
+                    // la profundidad validada por A* distingue Wade de natación real.
+                    bool deepWaterContact = !shallowWading && (entity.Swimming
+                        || (entity.FeetInLiquid && waterContactDepthSampleValid && waterContactDepthSample > 1));
+                    bool waterEscapePathInProgress = waterEscapeActive && waterEscapeRouteActive && navigating;
+                    bool shouldRunWaterEscape = deepWaterContact
+                        || (waterEscapeActive && hasWaterContact && (!shallowWading || waterEscapePathInProgress))
+                        || (hasWaterContact && !shallowWading && !shallowCombatRoute);
+                    if (shallowWading) SyncWaterAnimationWithPhysics();
+                    if (shouldRunWaterEscape)
                     {
                         waterDryTimer = 0f;
                         waterDrySamples = 0;
+                        if (ShouldContinueAquaticMeleeCombat())
+                        {
+                            if (waterEscapeActive || coordinatedTaskOwner == AutonomyIntent.WaterEscape)
+                            {
+                                CancelNavigationForWaterEscape();
+                                waterEscapeActive = false;
+                                waterEscapeRetryTimer = 0f;
+                                CompleteSurvivalLearningObservation(DecisionLearningAction.SurvivalWaterEscape,
+                                    DecisionLearningOutcome.Interrupted);
+                                if (comp.IsHired && coordinatedTaskOwner == AutonomyIntent.WaterEscape)
+                                    TaskCoordinatorComplete(AutonomyIntent.WaterEscape,
+                                        "el objetivo melee válido está en agua; cedo la emergencia al combate acuático");
+                                LogCd("water-escape-yield-aquatic-combat", 4f,
+                                    "no fuerzo la salida del agua: conservo el combate melee contra el objetivo acuático confirmado");
+                            }
+                            SyncWaterAnimationWithPhysics();
+                            return false;
+                        }
                         if (comp.IsHired && !TaskCoordinatorTryClaim(AutonomyIntent.WaterEscape,
                             "salir del agua antes de cualquier otra decisión")) return true;
                         if (comp.IsHired) RecordAutonomyIntent(AutonomyIntent.WaterEscape);
@@ -81,6 +174,25 @@ namespace CompanionsMod
                         TickSurvivalLearningMaintenance();
                         TickWaterEscapeNavigation(dt);
                         return true;
+                    }
+                    if (shallowWading && !waterEscapeActive)
+                    {
+                        // Una ruta de evacuación anterior puede haber terminado justo
+                        // cuando el cuerpo aún toca una lámina de un bloque. Esa superficie
+                        // ya es transitable: liberar el propietario residual, no volver a
+                        // reclamar WaterEscape cada tick.
+                        if (comp.IsHired && coordinatedTaskOwner == AutonomyIntent.WaterEscape)
+                        {
+                            CompleteSurvivalLearningObservation(DecisionLearningAction.SurvivalWaterEscape,
+                                DecisionLearningOutcome.Interrupted);
+                            TaskCoordinatorComplete(AutonomyIntent.WaterEscape,
+                                "el contacto actual es vadeo de profundidad 1, no una emergencia acuática");
+                        }
+                        SyncWaterAnimationWithPhysics();
+                        LogCd("astar-shallow-wade-no-escape", 5f,
+                            shallowCombatRoute
+                                ? "estoy vadeando agua de profundidad 1; conservo la ruta A* de combate validada y camino sin animación de nado"
+                                : "estoy vadeando agua de profundidad 1; camino como en terreno somero y no vuelvo a activar la salida de emergencia");
                     }
                     if (waterEscapeActive || swimming)
                     {
@@ -107,6 +219,7 @@ namespace CompanionsMod
                     if (preservationTrapped) TryNotifyPreservationHelp();
                     TickSurvivalLearningMaintenance();
                     return false;
+                }
 
                 case SurvivalMotorPhase.Unhired:
                     if (TryFlee(dt))
@@ -138,49 +251,13 @@ namespace CompanionsMod
                         CompleteSurvivalLearningObservation(DecisionLearningAction.SurvivalHealthRetreat,
                             DecisionLearningOutcome.Success);
 
-                    // Una retirada táctica ya decidida por TryFight debe pasar al motor
-                    // Flee antes de volver a evaluar combate. BeginGuardThreatRetreat solo
-                    // marca el peligro y cancela el movimiento anterior; TryFlee es quien
-                    // transfiere Combat→Flee, conserva (cuando corresponde) el trabajo y
-                    // mantiene un único propietario de navegación/equipo.
-                    if (role == CompanionRole.Guardian && guardThreatRetreating)
-                    {
-                        bool preserveGuardWork = damageResponseCombatActive || damageResponseFleeActive;
-                        Entity retreatThreat = guardThreatEntityId != 0L
-                            ? sapi?.World?.GetEntityById(guardThreatEntityId) : null;
-                        // La retirada táctica se origina en un objetivo que el Guardia
-                        // ya adquirió dentro de su puesto (que puede ser >14 bloques).
-                        // No recortarla al radio genérico de TryFlee: se conserva el límite
-                        // original del puesto para esta entidad ya adquirida.
-                        double configuredGuardRadius = comp != null ? comp.GuardianRadius : 14d;
-                        double retreatThreatLimit = preserveGuardWork
-                            ? CombatDamageResponseRadius
-                            : Math.Max(14d, configuredGuardRadius);
-                        if (retreatThreat == null || !retreatThreat.Alive || !IsHostile(retreatThreat)
-                            || retreatThreat.Pos.Dimension != entity.Pos.Dimension
-                            || entity.Pos.XYZ.DistanceTo(retreatThreat.Pos.XYZ) > retreatThreatLimit)
-                            retreatThreat = null;
-
-                        if (TryFlee(dt, retreatThreat, preserveWorkState: preserveGuardWork))
-                        {
-                            RecordAutonomyIntent(AutonomyIntent.Flee);
-                            return true;
-                        }
-
-                        // TryFlee puede terminar aquí cuando ya no quedan amenazas en el
-                        // radio de retirada o si el coordinador aún no concede el turno.
-                        // En ambos casos consumimos este Tick para no reactivar TryFight
-                        // y alternar combate/linterna mientras se completa la transición.
-                        return true;
-                    }
-
                     // Daño real de un atacante hostil interrumpe cualquier profesión y
                     // cualquier orden (incluidos Seguir/Pausa). El rol elige la respuesta:
                     // Guardian/defensa cercana combate; los perfiles productivos se retiran.
                     // El estado de trabajo se conserva para reanudarse al despejar la zona.
                     if (damageResponsePending)
                     {
-                        bool useCombatResponse = !damageResponseFleeActive && !guardThreatRetreating
+                        bool useCombatResponse = !damageResponseFleeActive
                             && (role == CompanionRole.Guardian || recollectionCloseDefense);
                         if (useCombatResponse)
                         {
@@ -238,19 +315,21 @@ namespace CompanionsMod
             // No gastar consumibles en mitad de una amenaza inmediata. La fase crítica
             // posterior reclama retirada/combate/huida y la curación se reintentará cuando
             // la zona vuelva a estar despejada.
-            // Mientras la respuesta defensiva manda sobre el trabajo normal, no consumir
-            // medicina. La retirada médica es una excepción: HealthRetreat ya controla
-            // el movimiento y el filtro de amenaza inmediata de abajo (8 bloques) sigue
-            // impidiendo curarse bajo ataque cercano. No mantener bloqueada la curación
-            // solo porque el indicador de respuesta al daño siga activo hasta que TryFight
-            // termine de resolver su ciclo.
             if (comp?.IsHired == true && !retreating
                 && (damageResponseCombatActive || damageResponseFleeActive))
+            {
+                LogCd("medical-care-blocked-combat-response", 6f,
+                    "aplazo la medicina mientras la respuesta defensiva mantiene el combate; volveré a intentarlo al iniciar la retirada segura");
                 return;
+            }
 
             if (comp?.IsHired == true && sapi?.World != null
                 && sapi.World.GetNearestEntity(entity.Pos.XYZ, 8f, 5f, e => IsHostile(e)) != null)
+            {
+                LogCd("medical-care-blocked-near-threat", 6f,
+                    "no consumo medicina: todavía hay un hostil a menos de 8 bloques; primero debo alejarme y encontrar un punto seguro");
                 return;
+            }
 
             float[] features = null;
             EntityBehaviorHealth health = entity.GetBehavior<EntityBehaviorHealth>();

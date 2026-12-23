@@ -11,8 +11,9 @@ namespace CompanionsMod
         // para revalidarla antes de ceder a otro objetivo. El enfriamiento del escaneo
         // A* no consume esta ventana.
         const long CombatTargetPathFailureGraceMs = 6000L;
-        // Un impacto nuevo interrumpe el foco hasta 7 bloques normalmente y hasta el
-        // radio de respuesta (25) cuando el NPC está defendiendo daño recibido.
+        const double CombatUrgentAlternativeDistance = 3.5d;
+        // Un enemigo que acaba de infligir daño real puede interrumpir un foco lejano
+        // hasta 7 bloques 3D; la proximidad sin daño no rompe Target Lock.
         const double CombatRecentAttackerInterruptDistance = 7.0d;
         // Daño confirmado puede interrumpir cualquier trabajo dentro del radio efectivo
         // de combate, incluidos atacantes a distancia. No altera el Target Lock normal.
@@ -30,7 +31,6 @@ namespace CompanionsMod
 
             double radiusSq = radius * radius;
             Entity best = null;
-            long newestHitMs = 0L;
             double bestScore = double.MaxValue;
             foreach (Entity candidate in nearby)
             {
@@ -38,17 +38,12 @@ namespace CompanionsMod
                     || !IsHostile(candidate) || !comp.IsRecentCombatAttacker(candidate)) continue;
                 double distanceSq = entity.Pos.XYZ.SquareDistanceTo(candidate.Pos.X, candidate.Pos.Y, candidate.Pos.Z);
                 if (distanceSq > radiusSq) continue;
-                long lastHitMs = comp.GetRecentCombatAttackerLastHitMs(candidate);
-                if (lastHitMs <= 0L || lastHitMs < newestHitMs) continue;
                 double distance = Math.Sqrt(distanceSq);
                 double damagePriority = Math.Min(1000d, comp.GetRecentCombatAttackerDamage(candidate));
                 double score = distance - Math.Min(2.5d, damagePriority * 0.03d);
-                if (lastHitMs > newestHitMs || (lastHitMs == newestHitMs && score < bestScore))
-                {
-                    newestHitMs = lastHitMs;
-                    bestScore = score;
-                    best = candidate;
-                }
+                if (score >= bestScore) continue;
+                bestScore = score;
+                best = candidate;
             }
             return best;
         }
@@ -78,14 +73,12 @@ namespace CompanionsMod
         }
 
         bool IsRecentCombatAttackerWithinInterruptRange(Entity candidate, Vec3d center,
-            BlockPos guardCenter, bool damageResponseRange = false)
+            BlockPos guardCenter)
         {
             if (candidate == null || center == null || comp?.IsRecentCombatAttacker(candidate) != true
                 || !IsHostile(candidate)) return false;
             if (guardCenter != null && !InsideGuardRadius(candidate.Pos.XYZ, guardCenter)) return false;
-            double interruptDistance = damageResponseRange || damageResponseCombatActive
-                ? CombatDamageResponseRadius : CombatRecentAttackerInterruptDistance;
-            double limitSq = interruptDistance * interruptDistance;
+            double limitSq = CombatRecentAttackerInterruptDistance * CombatRecentAttackerInterruptDistance;
             return center.SquareDistanceTo(candidate.Pos.X, candidate.Pos.Y, candidate.Pos.Z) <= limitSq;
         }
 
@@ -141,78 +134,53 @@ namespace CompanionsMod
         }
 
         Entity FindNearestRecentCombatAttacker(Entity[] nearby, Vec3d center, BlockPos guardCenter,
-            long excludedEntityId = 0L, bool damageResponseRange = false, float maxDistance3D = 0f)
+            long excludedEntityId = 0L, Entity deferredFocus = null)
         {
             if (nearby == null || center == null) return null;
-            var attackers = new List<(Entity target, double baseScore, long lastHitMs)>();
+            var attackers = new List<(Entity target, double distance, double baseScore)>();
             Entity lockedFocus = excludedEntityId != 0L
                 ? sapi?.World?.GetEntityById(excludedEntityId) : null;
-            long focusStartedMs = lockedFocus != null && IsCurrentCombatTarget(lockedFocus)
-                ? combatDiagnosticTargetStartedMs : 0L;
-            long newestHitMs = 0L;
-
-            foreach (Entity candidate in nearby)
-            {
-                if (candidate?.EntityId == excludedEntityId
-                    || !IsRecentCombatAttackerWithinInterruptRange(
-                        candidate, center, guardCenter, damageResponseRange)
-                    || comp?.HasPendingRecentCombatAttackerPathProbe(candidate) != true) continue;
-
-                double distanceSq = center.SquareDistanceTo(
-                    candidate.Pos.X, candidate.Pos.Y, candidate.Pos.Z);
-                if (maxDistance3D > 0f && distanceSq > maxDistance3D * maxDistance3D) continue;
-
-                long lastHitMs = comp?.GetRecentCombatAttackerLastHitMs(candidate) ?? 0L;
-                // Un impacto anterior al foco actual ya fue considerado: no debe
-                // interrumpirlo otra vez mientras siga viva la memoria de 20 segundos.
-                // El probe pendiente prueba que el impacto es nuevo. Permitir igualdad
-                // cubre dos eventos dentro del mismo milisegundo del reloj del mundo.
-                if (lastHitMs <= 0L || (focusStartedMs > 0L && lastHitMs < focusStartedMs)) continue;
-
-                double distance = Math.Sqrt(distanceSq);
-                double damagePriority = Math.Min(1000d,
-                    comp?.GetRecentCombatAttackerDamage(candidate) ?? 0f);
-                double baseScore = distance - Math.Min(2.5d, damagePriority * 0.03d);
-                attackers.Add((candidate, baseScore, lastHitMs));
-                if (lastHitMs > newestHitMs) newestHitMs = lastHitMs;
-            }
-            if (attackers.Count == 0) return null;
-
-            // Si varios enemigos dañaron al compañero, el impacto más reciente manda.
-            // La distancia, el daño acumulado y la red solo desempatan atacantes del
-            // mismo instante; un agresor antiguo no desplaza al nuevo foco cada tick.
-            var newestAttackers = new List<(Entity target, double baseScore, long lastHitMs)>();
-            foreach (var item in attackers)
-                if (item.lastHitMs == newestHitMs) newestAttackers.Add(item);
-            if (newestAttackers.Count == 1) return newestAttackers[0].target;
-
             Entity baselineBest = null;
             Entity baselineSecond = null;
             double baselineScore = double.MaxValue;
             double secondBaselineScore = double.MaxValue;
-            foreach (var item in newestAttackers)
+
+            foreach (Entity candidate in nearby)
             {
-                if (item.baseScore < baselineScore)
+                if (candidate?.EntityId == excludedEntityId
+                    || !IsRecentCombatAttackerWithinInterruptRange(candidate, center, guardCenter)) continue;
+                double distance = Math.Sqrt(center.SquareDistanceTo(
+                    candidate.Pos.X, candidate.Pos.Y, candidate.Pos.Z));
+                double damagePriority = Math.Min(1000d,
+                    comp?.GetRecentCombatAttackerDamage(candidate) ?? 0f);
+                double baseScore = distance - Math.Min(2.5d, damagePriority * 0.03d);
+                attackers.Add((candidate, distance, baseScore));
+                if (baseScore < baselineScore)
                 {
                     secondBaselineScore = baselineScore;
                     baselineSecond = baselineBest;
-                    baselineScore = item.baseScore;
-                    baselineBest = item.target;
+                    baselineScore = baseScore;
+                    baselineBest = candidate;
                 }
-                else if (item.baseScore < secondBaselineScore)
+                else if (baseScore < secondBaselineScore)
                 {
-                    secondBaselineScore = item.baseScore;
-                    baselineSecond = item.target;
+                    secondBaselineScore = baseScore;
+                    baselineSecond = candidate;
                 }
             }
+            if (attackers.Count == 0) return null;
 
             Entity best = null;
             double bestScore = double.MaxValue;
-            foreach (var item in newestAttackers)
+            foreach (var item in attackers)
             {
                 Entity competitor = lockedFocus != null && lockedFocus.EntityId != item.target.EntityId
                     ? lockedFocus
-                    : (baselineBest?.EntityId != item.target.EntityId ? baselineBest : baselineSecond);
+                    : (deferredFocus != null && deferredFocus.EntityId != item.target.EntityId
+                        ? deferredFocus
+                        : (baselineBest?.EntityId != item.target.EntityId ? baselineBest : baselineSecond));
+                // La red solo ordena enemigos que ya han causado daño real y están dentro
+                // del radio defensivo; nunca inventa hostilidad ni amplía el alcance.
                 double score = item.baseScore
                     + GetCombatTargetPriorityPenalty(item.target, competitor) * 1.25d;
                 if (score < bestScore)
@@ -236,7 +204,7 @@ namespace CompanionsMod
                     lastCombatNeuralAttackerChangeMs = now;
                     GetDecisionLearning()?.NoteDecisionChanged(DecisionLearningDomain.Combat);
                     LogCd("combat-neural-attacker-choice", 15f,
-                        "la red neuronal desempató atacantes que dañaron al compañero en el mismo instante; elegido="
+                        "la red neuronal cambió la prioridad entre atacantes que ya me habían dañado; elegido="
                         + best.EntityId + "; criterio distancia/daño habría elegido=" + baselineBest.EntityId);
                 }
             }
@@ -282,5 +250,35 @@ namespace CompanionsMod
             combatTargetPathFailureSinceMs = 0L;
         }
 
+        bool HasUrgentCombatAlternative(Entity[] nearby, Vec3d center, long lockedTargetId,
+            float maxDistance3D, BlockPos guardCenter)
+        {
+            if (nearby == null || center == null || lockedTargetId == 0L) return false;
+            Entity locked = sapi?.World?.GetEntityById(lockedTargetId);
+            if (locked == null || !locked.Alive || !IsHostile(locked)) return true;
+
+            double lockedDistanceSq = center.SquareDistanceTo(locked.Pos.X, locked.Pos.Y, locked.Pos.Z);
+            if (maxDistance3D > 0f && lockedDistanceSq > maxDistance3D * maxDistance3D) return true;
+            if (guardCenter != null && !InsideGuardRadius(locked.Pos.XYZ, guardCenter)) return true;
+
+            // La cercanía por sí sola no rompe el bloqueo: cruzarse con un mob no basta.
+            // Sí puede interrumpirlo cualquier hostil que haya infligido daño real reciente,
+            // aunque ya pertenezca a una facción hostil normal y no a la lista retaliatoria.
+            double recentAttackerDistanceSq = CombatRecentAttackerInterruptDistance
+                * CombatRecentAttackerInterruptDistance;
+            double retaliatoryDistanceSq = CombatUrgentAlternativeDistance
+                * CombatUrgentAlternativeDistance;
+            foreach (Entity candidate in nearby)
+            {
+                if (candidate == null || candidate.EntityId == lockedTargetId || !IsHostile(candidate)) continue;
+                if (guardCenter != null && !InsideGuardRadius(candidate.Pos.XYZ, guardCenter)) continue;
+                double distanceSq = center.SquareDistanceTo(candidate.Pos.X, candidate.Pos.Y, candidate.Pos.Z);
+                if (comp?.IsRecentCombatAttacker(candidate) == true
+                    && distanceSq <= recentAttackerDistanceSq) return true;
+                if (comp?.IsRetaliatoryHostile(candidate) == true
+                    && distanceSq <= retaliatoryDistanceSq) return true;
+            }
+            return false;
+        }
     }
 }

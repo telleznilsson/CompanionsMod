@@ -6,10 +6,10 @@ namespace CompanionsMod
 {
     public partial class CompanionWorker
     {
-        // Margen exclusivo del objetivo ya adquirido para absorber retroceso de melee
-        // y pequeñas omisiones del escaneo. Solo se aplica a ese EntityId; los enemigos
-        // nuevos siguen sujetos al radio y a la frontera normal del puesto.
-        const double CombatTargetLockGrace = 4.5d;
+        // Margen exclusivo de retención del objetivo ya adquirido. No amplía la
+        // detección de objetivos nuevos; en Guardia respeta el puesto y en Escolta
+        // solo prolonga brevemente el foco ya adquirido dentro de sus radios originales.
+        const double CombatTargetLockGrace = 1.5d;
 
         /// <summary>
         /// Reintroduce únicamente el objetivo que ya estaba combatiendo Guardia o Escolta,
@@ -46,10 +46,9 @@ namespace CompanionsMod
                     > maxDistance * maxDistance)
                 return nearby;
 
-            // Guardia conserva su esfera normal para nuevas adquisiciones; el único
-            // objetivo ya fijado recibe la misma gracia limitada contra knockback.
-            if (guardCenter != null
-                && !InsideGuardRadius(locked.Pos.XYZ, guardCenter, retentionGrace))
+            // Guardia conserva la frontera de la patrulla. Escolta no tiene centro fijo:
+            // el límite aquí sigue siendo el rango concreto de la búsqueda actual.
+            if (guardCenter != null && !InsideGuardRadius(locked.Pos.XYZ, guardCenter))
                 return nearby;
 
             if (nearby != null)
@@ -84,7 +83,8 @@ namespace CompanionsMod
             }
 
             long now = sapi?.World?.ElapsedMilliseconds ?? 0L;
-            if (!guardCombatNoTargetGraceActive)
+            bool firstTransitionTick = !guardCombatNoTargetGraceActive;
+            if (firstTransitionTick)
             {
                 guardCombatNoTargetGraceActive = true;
                 guardCombatNoTargetSinceMs = now;
@@ -99,7 +99,7 @@ namespace CompanionsMod
 
             combatSleepHoldTimer = Math.Max(combatSleepHoldTimer, CombatSleepGraceSeconds);
             CancelBowDraw();
-            StopNav();
+            if (firstTransitionTick) StopNav();
             LogCd("combat-target-transition-grace", 1f,
                 "mantengo la prioridad de combate durante una breve transición; vuelvo a buscar al siguiente enemigo");
             return true;

@@ -23,7 +23,6 @@ namespace CompanionsMod
         List<float[]> navigationLearningRoute;
         bool[] navigationLearningReported;
         float[] combatLearningPendingFeatures;
-        bool combatLearningPendingUsesApproach;
         long combatLearningPendingTargetId;
         DecisionLearningAction combatLearningPendingAction = DecisionLearningAction.Other;
         long lastCombatLearningOutcomeMs;
@@ -36,9 +35,6 @@ namespace CompanionsMod
             public Entity Projectile;
             public Entity Target;
             public long TargetEntityId;
-            public long LaunchTimeMs;
-            public long ExpectedFlightMs;
-            public bool ClearShotAtLaunch;
             public long DeadlineMs;
             public float[] Features;
         }
@@ -186,6 +182,22 @@ namespace CompanionsMod
             return true;
         }
 
+        void InvalidateDecisionLearningRangedKitContext(bool hasCompatibleBowAndAmmo)
+        {
+            if (!decisionLearningAgentContextReady) return;
+            bool cachedRangedKit = decisionLearningAgentContext[9] >= 0.5f;
+            if (cachedRangedKit == hasCompatibleBowAndAmmo) return;
+
+            // El índice 54 (contexto 45 + 9) ya representa arco y munición compatibles.
+            // Si se rompe el arco o se agota/cambia la munición, no esperar el refresco
+            // amortizado de 2 s: la siguiente predicción debe usar el equipo real.
+            decisionLearningAgentContextReady = false;
+            decisionLearningAgentContextRefreshAtMs = 0L;
+            LogCd("decision-learning-ranged-kit-refresh", 3f,
+                "actualizo el contexto neuronal del equipo a "
+                + (hasCompatibleBowAndAmmo ? "arco + munición compatible" : "combate sin equipo de distancia"));
+        }
+
         void RefreshDecisionLearningAgentContext()
         {
             sapi ??= entity?.Api as Vintagestory.API.Server.ICoreServerAPI;
@@ -303,6 +315,10 @@ namespace CompanionsMod
 
         bool HasNavigationLearningForEdge(StepKind kind, double verticalDelta)
         {
+            // WaterLeap se evalúa mediante el canal NavigationWaterTransition que ya
+            // consulta GetWaterTransitionSearchPenalty; no debe recibir además una
+            // penalización genérica Walk/Leap con una semántica distinta.
+            if (kind == StepKind.WaterLeap) return false;
             DecisionLearningAction action = kind == StepKind.Leap ? DecisionLearningAction.Leap
                 : kind == StepKind.ClimbUp || kind == StepKind.ClimbDown ? DecisionLearningAction.Climb
                 : kind == StepKind.Door ? DecisionLearningAction.Door
@@ -565,10 +581,10 @@ namespace CompanionsMod
             double dz = destination.Z - fromPosition.Z;
             double horizontal = Math.Sqrt(dx * dx + dz * dz);
             double rawVertical = destination.Y - fromPosition.Y;
-            // Las características se cuantizan igual que las 18 clases de caché:
+            // Las características se cuantizan igual que las 27 clases de caché:
             // así una predicción reutilizada representa exactamente la misma entrada.
             double vertical = rawVertical > 0.35d ? 1d : rawVertical < -0.35d ? -1d : 0d;
-            double sourceDepth = fromDepth <= 1 ? 1d : 2d;
+            double sourceDepth = fromDepth <= 0 ? 0d : fromDepth <= 1 ? 1d : 2d;
             double destinationDepth = !destinationWater ? 0d : toDepth <= 1 ? 1d : 2d;
             // El mismo contexto de origen se usa durante la búsqueda (antes de moverse)
             // y al preparar la ruta. Así la caché por clase de transición no reutiliza
@@ -578,12 +594,13 @@ namespace CompanionsMod
             int z = (int)Math.Floor(entity.Pos.Z);
             GetDecisionEdgeAwareness(x, y, z,
                 out float coverage, out float hazards, out float liquids);
-            double transitionRisk = (sourceDepth >= 2 ? 0.12d : 0.04d)
+            double transitionRisk = (sourceDepth >= 2 ? 0.12d : sourceDepth <= 0 ? 0.06d : 0.04d)
                 + (destinationWater && destinationDepth >= 2 ? 0.10d : 0d)
                 + (vertical > 0d ? 0.12d : 0d)
                 + (shoreExit ? 0.08d : 0d);
             double depthChange = Math.Abs(destinationDepth - sourceDepth);
             double quality = shoreExit ? 0.90d
+                : sourceDepth <= 0 ? 0.62d
                 : destinationDepth <= 1 ? 0.72d : 0.55d;
 
             float[] features = BuildDecisionFeatures(
@@ -602,11 +619,14 @@ namespace CompanionsMod
 
         double GetWaterTransitionSearchPenalty(NodeRec from, NodeRec to)
         {
-            if (from == null || to == null || !from.Water
+            if (from == null || to == null || (!from.Water && !to.Water)
                 || !HasDecisionLearningExperience(DecisionLearningDomain.Navigation,
                     DecisionLearningAction.NavigationWaterTransition)) return 0d;
 
-            int fromDepthBucket = from.WaterDepth <= 1 ? 0 : 1;
+            // 0 = suelo seco, 1 = agua somera, 2 = agua profunda.
+            // Así el aprendizaje también puede puntuar la entrada tierra->agua,
+            // sin confundirla con una transición que comienza ya nadando.
+            int fromDepthBucket = !from.Water ? 0 : from.WaterDepth <= 1 ? 1 : 2;
             int toDepthBucket = !to.Water ? 0 : to.WaterDepth <= 1 ? 1 : 2;
             int verticalBucket = to.Surface > from.Surface + 0.35d ? 2
                 : to.Surface < from.Surface - 0.35d ? 0 : 1;
@@ -618,7 +638,7 @@ namespace CompanionsMod
             Vec3d fromPosition = new Vec3d(from.X + 0.5d, from.Surface, from.Z + 0.5d);
             Vec3d destination = new Vec3d(to.X + 0.5d, to.Surface, to.Z + 0.5d);
             float[] features = BuildWaterTransitionLearningFeatures(fromPosition,
-                from.WaterDepth, destination, to.WaterDepth, to.Water,
+                from.Water ? from.WaterDepth : 0, destination, to.WaterDepth, to.Water,
                 !to.Water, waterExitFailureStreak);
             double penalty = features == null ? 0d : GetLearnedRiskPenalty(features, 0.75d);
             waterExitLearningPenaltyCache[cacheIndex] = penalty;
@@ -788,7 +808,6 @@ namespace CompanionsMod
             if (combatLearningPendingFeatures != null)
                 RecordDecisionOutcome(combatLearningPendingFeatures, DecisionLearningOutcome.NotExecuted);
             combatLearningPendingFeatures = null;
-            combatLearningPendingUsesApproach = false;
             combatLearningPendingTargetId = 0L;
             combatLearningPendingAction = DecisionLearningAction.Other;
             foreach (PendingBowAimShot pendingShot in pendingBowAimShots.Values)
@@ -863,7 +882,7 @@ namespace CompanionsMod
                 awarenessCoverage, hazardDensity, liquidDensity, GetOwnHealthFraction(),
                 GetTargetHealthFraction(foe), GetOwnHorizontalSpeedFeature(),
                 GetTargetSpeedFeature(foe), lineOfSight ? 0.85d : 0.15d);
-            ApplyCombatEnvironmentLearningFeatures(features, entity?.Pos?.XYZ, action, lineOfSight, foe);
+            ApplyCombatEnvironmentLearningFeatures(features, entity?.Pos?.XYZ, action, lineOfSight);
             return features;
         }
 
@@ -965,54 +984,7 @@ namespace CompanionsMod
                 (action == DecisionLearningAction.Bow || action == DecisionLearningAction.CombatBowAim)
                     ? (lineOfSight ? 0.95d : 0.05d)
                     : (lineOfSight ? 0.85d : 0.15d));
-            ApplyCombatEnvironmentLearningFeatures(features, position, action, lineOfSight, foe);
-            return features;
-        }
-
-        double MeasureMeleeApproachRouteDistance(Vec3d origin, Vec3d stand, List<PathStep> route)
-        {
-            if (origin == null || stand == null) return 0d;
-            double directDistance = origin.DistanceTo(stand);
-            if (route == null || route.Count == 0) return directDistance;
-
-            double routeDistance = 0d;
-            Vec3d previous = origin;
-            for (int i = 0; i < route.Count; i++)
-            {
-                Vec3d waypoint = route[i].Target;
-                if (waypoint == null) continue;
-                routeDistance += previous.DistanceTo(waypoint);
-                previous = waypoint;
-            }
-            double finalGap = previous.DistanceTo(stand);
-            if (finalGap > 0.15d) routeDistance += finalGap;
-            return routeDistance > 0.001d ? routeDistance : directDistance;
-        }
-
-        float[] BuildMeleeApproachLearningFeatures(Entity foe, Vec3d stand,
-            double bodyGap, List<PathStep> route, bool lineOfSight)
-        {
-            if (foe?.Pos == null || stand == null || entity?.Pos == null) return null;
-            double directDistance = entity.Pos.XYZ.DistanceTo(stand);
-            double routeDistance = MeasureMeleeApproachRouteDistance(entity.Pos.XYZ, stand, route);
-            double detourRatio = routeDistance / Math.Max(0.75d, directDistance);
-
-            // Reutiliza Combat/Melee y las mismas 55 entradas. El slot 21 conserva
-            // su significado histórico (distancia stand-enemigo); el 24, que estaba
-            // vacío para melee, combina coste de desplazamiento, margen corporal y
-            // desvío de A*. No se desplazan slots ni se cambia el formato persistido.
-            float[] features = BuildCombatPositionLearningFeatures(foe,
-                DecisionLearningAction.Melee, stand, stand.DistanceTo(foe.Pos.XYZ), lineOfSight);
-            if (features == null) return null;
-            double travelCost = directDistance / 32d;
-            double bodyGapDeviation = Math.Abs(bodyGap - 0.95d) / 1.45d;
-            double routeDetourExcess = Math.Max(0d, detourRatio - 1d) / 3d;
-            features[24] = NormalizeLearning(travelCost * 0.35d
-                + bodyGapDeviation * 0.35d + routeDetourExcess * 0.30d);
-            // Esta observación solo llega aquí después de que TryStand, LOS y A* hayan
-            // confirmado la candidata. El modelo aprende sobre posiciones ejecutables.
-            features[27] = lineOfSight ? 1f : 0f;
-            features[30] = 1f;
+            ApplyCombatEnvironmentLearningFeatures(features, position, action, lineOfSight);
             return features;
         }
 
@@ -1060,33 +1032,16 @@ namespace CompanionsMod
         }
 
         void SetCombatLearningPending(Entity foe, DecisionLearningAction action,
-            double distance, bool lineOfSight, float[] preparedFeatures = null, Vec3d selectedStand = null)
+            double distance, bool lineOfSight)
         {
             long nextTargetId = foe?.EntityId ?? 0L;
-            bool samePending = combatLearningPendingFeatures != null
-                && combatLearningPendingTargetId == nextTargetId
-                && combatLearningPendingAction == action;
-
-            bool nextUsesApproach = action == DecisionLearningAction.Melee
-                && selectedStand != null && preparedFeatures != null;
-
-            // La caché A* conserva la evaluación exacta del stand confirmado. Mientras
-            // siga siendo la misma candidata, mantener el mismo vector hasta el golpe o
-            // el fallo real de navegación. No sustituirlo cada tick.
-            if (samePending && action == DecisionLearningAction.Melee
-                && combatLearningPendingUsesApproach && nextUsesApproach
-                && object.ReferenceEquals(combatLearningPendingFeatures, preparedFeatures)) return;
-
-            if (combatLearningPendingFeatures != null && !samePending)
+            // Si la evaluación anterior se reemplaza antes de ejecutar el ataque, se
+            // conserva como no ejecutada; no se convierte en un falso fallo.
+            if (combatLearningPendingFeatures != null
+                && (combatLearningPendingTargetId != nextTargetId
+                    || combatLearningPendingAction != action))
                 RecordDecisionOutcome(combatLearningPendingFeatures, DecisionLearningOutcome.NotExecuted);
-            else if (combatLearningPendingFeatures != null && samePending
-                && action == DecisionLearningAction.Melee
-                && (combatLearningPendingUsesApproach || nextUsesApproach))
-                RecordDecisionOutcome(combatLearningPendingFeatures, DecisionLearningOutcome.NotExecuted);
-
-            combatLearningPendingFeatures = preparedFeatures
-                ?? BuildCombatLearningFeatures(foe, action, distance, lineOfSight);
-            combatLearningPendingUsesApproach = nextUsesApproach;
+            combatLearningPendingFeatures = BuildCombatLearningFeatures(foe, action, distance, lineOfSight);
             combatLearningPendingTargetId = nextTargetId;
             combatLearningPendingAction = action;
         }
@@ -1103,11 +1058,9 @@ namespace CompanionsMod
             // Un obstáculo puede mantener al NPC intentando atacar durante cientos de
             // ticks. No convertir cada tick bloqueado en una nueva experiencia idéntica:
             // exigir una ventana entre fallos del mismo objetivo y acción.
-            bool blockedByLineOfSight = combatLearningPendingFeatures.Length > 27
-                && combatLearningPendingFeatures[27] < 0.5f;
-            long duplicateWindowMs = action == DecisionLearningAction.Melee
-                && outcome == DecisionLearningOutcome.DecisionFailure ? 10000L
-                : blockedByLineOfSight ? 6000L : 1500L;
+            bool blockedByLineOfSight = combatLearningPendingFeatures.Length > 26
+                && combatLearningPendingFeatures[26] < 0.5f;
+            long duplicateWindowMs = blockedByLineOfSight ? 6000L : 1500L;
             // Repetir el mismo resultado de una misma acción/objetivo dentro de la
             // ventana no añade evidencia nueva. Se deduplican también bloqueos y rutas
             // ausentes, pero por su propia categoría: nunca se convierten en fallos
@@ -1132,20 +1085,15 @@ namespace CompanionsMod
                 lastCombatLearningOutcome = outcome;
             }
             combatLearningPendingFeatures = null;
-            combatLearningPendingUsesApproach = false;
             combatLearningPendingTargetId = 0L;
             combatLearningPendingAction = DecisionLearningAction.Other;
         }
 
-        float[] BuildBowAimLearningFeatures(Entity target, Vec3d shooterFeet, double distance,
+        float[] BuildBowAimLearningFeatures(Entity target, Vec3d origin, double distance,
             bool lineOfSight, ItemStack bowStack, ItemStack arrowStack)
         {
-            // BuildCombatPositionLearningFeatures recibe la posición de los pies y
-            // calcula desde allí el origen ocular del raycast. No pasarle el punto de
-            // disparo ya elevado: eso sumaba LocalEyePos dos veces y falseaba el canal
-            // de línea de tiro y el contexto vertical de BowAim.
             float[] features = BuildCombatPositionLearningFeatures(target,
-                DecisionLearningAction.CombatBowAim, shooterFeet, distance, lineOfSight);
+                DecisionLearningAction.CombatBowAim, origin, distance, lineOfSight);
             if (features == null) return null;
 
             // Distancia logísticamente acotada, sin un alcance máximo artificial.
@@ -1181,8 +1129,7 @@ namespace CompanionsMod
             return Math.Max(0.008d, Math.Min(initialSpread, spread));
         }
 
-        void RegisterPendingBowAimShot(Entity projectile, Entity target, float[] features,
-            double flightTicks, bool clearShotAtLaunch)
+        void RegisterPendingBowAimShot(Entity projectile, Entity target, float[] features, double flightTicks)
         {
             if (projectile == null || target == null || features == null || sapi?.World == null) return;
             long id = projectile.EntityId;
@@ -1191,8 +1138,6 @@ namespace CompanionsMod
             // La observación permanece abierta hasta el tiempo de vuelo calculado + margen.
             // No se convierte una demora de un tiro lejano en un fallo prematuro.
             double flightMs = Math.Max(0d, flightTicks) / 60d * 1000d;
-            long expectedFlightMs = Math.Max(1L, (long)Math.Ceiling(flightMs));
-            long launchTimeMs = sapi.World.ElapsedMilliseconds;
             long timeoutMs = Math.Max(5000L, (long)Math.Ceiling(flightMs + 2500d));
 
             if (pendingBowAimShots.Count >= 32)
@@ -1215,10 +1160,7 @@ namespace CompanionsMod
                 Projectile = projectile,
                 Target = target,
                 TargetEntityId = target.EntityId,
-                LaunchTimeMs = launchTimeMs,
-                ExpectedFlightMs = expectedFlightMs,
-                ClearShotAtLaunch = clearShotAtLaunch,
-                DeadlineMs = launchTimeMs + timeoutMs,
+                DeadlineMs = sapi.World.ElapsedMilliseconds + timeoutMs,
                 Features = (float[])features.Clone()
             };
         }
@@ -1254,35 +1196,7 @@ namespace CompanionsMod
                 if (target == null || !target.Alive)
                     outcome = DecisionLearningOutcome.TargetInvalidated;
                 else if (projectile != null && projectile.Stuck && !projectile.EntityHit)
-                {
-                    // Un impacto temprano contra el mundo es una obstrucción, no un
-                    // error de puntería. Pero si el disparo tenía línea despejada al
-                    // salir y el proyectil se detuvo tras recorrer al menos el 85 % del
-                    // tiempo balístico previsto, ya es evidencia de que llegó a la zona
-                    // de impacto sin alcanzar al objetivo: se entrena como fallo real.
-                    // Así BowAim obtiene negativos observados sin convertir paredes
-                    // cercanas, objetivos desaparecidos o colisiones prematuras en fallos.
-                    long elapsedSinceLaunch = Math.Max(0L, now - observation.LaunchTimeMs);
-                    bool lateWorldImpact = observation.ExpectedFlightMs > 0L
-                        && elapsedSinceLaunch >= observation.ExpectedFlightMs * 0.85d;
-                    outcome = observation.ClearShotAtLaunch && lateWorldImpact
-                        ? DecisionLearningOutcome.ExecutionFailure
-                        : DecisionLearningOutcome.WorldBlocked;
-                    if (outcome == DecisionLearningOutcome.ExecutionFailure)
-                    {
-                        LogCd("bow-aim-late-world-miss-" + entry.Key, 1f,
-                            "puntería: flecha con línea inicial despejada se detuvo después de la ventana balística prevista; registro un fallo de puntería"
-                            + "; transcurrido=" + elapsedSinceLaunch + " ms; previsto="
-                            + observation.ExpectedFlightMs + " ms");
-                    }
-                    else
-                    {
-                        LogCd("bow-aim-world-blocked-" + entry.Key, 1f,
-                            "puntería: flecha bloqueada antes de completar la trayectoria prevista; conservo WorldBlocked sin entrenarlo como fallo"
-                            + "; transcurrido=" + elapsedSinceLaunch + " ms; previsto="
-                            + observation.ExpectedFlightMs + " ms; línea inicial=" + observation.ClearShotAtLaunch);
-                    }
-                }
+                    outcome = DecisionLearningOutcome.WorldBlocked;
                 else if (now >= observation.DeadlineMs)
                 {
                     // EntityHit sin callback OnHurt suele ser invulnerabilidad/atribución

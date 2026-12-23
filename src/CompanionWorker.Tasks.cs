@@ -91,6 +91,10 @@ namespace CompanionsMod
             CompleteSurvivalLearningObservation(DecisionLearningAction.SurvivalDamageResponse,
                 DecisionLearningOutcome.Interrupted);
             guardCombatThreatPresent = false;
+            combatTargetValidationPending = false;
+            ResetGuardCombatNoTargetGrace();
+            ResetCombatZoneNoPathGrace();
+            ClearCombatNavigationOwnership();
             cachedEscortThreatCount = 0;
             cachedEscortHasSuperiorThreat = false;
             cachedEscortHostilePresence = false;
@@ -254,11 +258,13 @@ namespace CompanionsMod
                 case AutonomyIntent.WaterEscape:
                     // Mantener la propiedad durante la pequeña histéresis de salida:
                     // los flags vanilla pueden fluctuar un tick al tocar la orilla.
-                    return waterEscapeActive || entity.Swimming || entity.FeetInLiquid || swimming;
+                    return waterEscapeActive
+                        || ((entity.Swimming || entity.FeetInLiquid) && !IsCachedShallowWadingContact())
+                        || (swimming && !IsCachedShallowWadingContact());
                 case AutonomyIntent.Combat:
-                    // El propietario defensivo también cubre la validación pendiente
-                    // de hostiles y la retirada táctica del Guardia. En ambos estados
-                    // fighting puede ser false mientras la decisión defensiva sigue activa.
+                    // Guardia conserva Combat por un objetivo realmente atacable, una
+                    // represalia/retirada táctica o una ruta ya en validación; la mera
+                    // presencia de hostiles sin acceso A* no puede apropiarse del turno.
                     return fighting || bowDrawing || damageResponseCombatActive || damageResponseFleeActive
                         || (comp?.Role == CompanionRole.Guardian
                             && (guardCombatThreatPresent || guardThreatRetreating))
@@ -459,6 +465,8 @@ namespace CompanionsMod
         bool TaskCoordinatorTransferCombatToFlee(string reason)
         {
             if (coordinatedTaskOwner != AutonomyIntent.Combat) return false;
+            ResetCombatZoneNoPathGrace();
+            ClearCombatNavigationOwnership();
             coordinatedTaskOwner = AutonomyIntent.Flee;
             coordinatedTaskState = CoordinatedTaskState.Active;
             coordinatedTaskOwnerSinceMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
@@ -472,6 +480,8 @@ namespace CompanionsMod
         bool TaskCoordinatorTransferFleeToCombat(string reason)
         {
             if (coordinatedTaskOwner != AutonomyIntent.Flee) return false;
+            ResetCombatZoneNoPathGrace();
+            ClearCombatNavigationOwnership();
             coordinatedTaskOwner = AutonomyIntent.Combat;
             coordinatedTaskState = CoordinatedTaskState.Active;
             coordinatedTaskOwnerSinceMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
@@ -552,12 +562,12 @@ namespace CompanionsMod
                 && depPhase != DepPhase.Approach) return false;
             if (IsTaskEmergency(coordinatedTaskOwner)
                 && IsCoordinatedTaskRuntimeValid(coordinatedTaskOwner)) return false;
-            // El Guardia no desolla mientras exista cualquier hostil dentro de su
-            // zona defensiva: primero concluye el combate, luego procesa los cadáveres.
+            // El Guardia no desolla mientras exista un objetivo realmente atacable
+            // o una retirada defensiva vigente; hostiles inaccesibles no bloquean el trabajo.
             if (IsGuardWorkProfile() && guardCombatThreatPresent)
             {
                 LogCd("skin-blocked-by-combat", 15f,
-                    "pospongo desollado: el Guardia conserva prioridad de combate mientras detecte hostiles en su zona");
+                    "pospongo desollado: el Guardia conserva prioridad mientras tenga un objetivo atacable o una defensa vigente");
                 return false;
             }
             if (IsEscortCombatProfile() && cachedEscortHostilePresence)

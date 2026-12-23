@@ -54,7 +54,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo ==== CompanionsMod 0.12.68-dev.5 / Vintage Story 1.22.7: Combat No-Route Release Test 1 ====
+echo ==== CompanionsMod 0.12.63 Shared A* Wade-First Deep-Water Escape Test10 ====
 echo VintageStory: "%VS_DIR%"
 dotnet build "CompanionsMod.csproj" -c Release -p:VSPath="%VS_DIR%"
 if errorlevel 1 (
@@ -64,7 +64,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-set "PACKAGE=companionsmod_0.12.68-dev.5_CombatNoRouteRelease_Test1.zip"
+set "PACKAGE=companionsmod_0.12.63_GuardRouteValidatedCombat_WadeAwareExplorationReturn_DeepWaterWadePriority_Test10.zip"
 set "MODS_CLIENT=%APPDATA%\Vintagestory\Mods"
 set "MODS_DATA=%APPDATA%\VintagestoryData\Mods"
 set "BACKUP=%APPDATA%\VintagestoryData\Mods_Backup\CompanionsMod"
