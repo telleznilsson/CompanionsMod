@@ -309,6 +309,8 @@ namespace CompanionsMod
             // tarea (por ejemplo, un desollado) después de cerrar Deposit.
             TaskCoordinatorComplete(AutonomyIntent.HarvesterWork,
                 "barrido local terminado y botín descargado");
+            if (comp?.IsHired == true && sameWorkSession && hadLoot && !partial)
+                RecordPersonalMemory(CompanionPersonalMemoryType.HarvestCompleted, 0d);
 
             string noticeKey = !hadLoot ? "msg-recollection-complete-empty"
                 : partial ? "msg-recollection-complete-partial" : "msg-recollection-complete";

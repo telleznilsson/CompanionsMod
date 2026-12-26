@@ -84,6 +84,23 @@ namespace CompanionsMod
             coordinatedTaskOwnerSinceMs = 0L;
             coordinatedTaskLastReason = reason ?? "nueva sesión";
             coordinatedTaskLastBlockReason = "-";
+            // Un cambio de orden/rol, KO o reinicio completo no puede heredar un
+            // objetivo pospuesto ni resultados A* de la sesión anterior.
+            string combatResetReason = "reinicio de sesión: " + (reason ?? "nueva sesión");
+            TraceCombatTargetLost(combatResetReason);
+            ClearDeferredCombatTarget(combatResetReason);
+            combatTargetValidationPending = false;
+            combatPathScanCd = 0f;
+            combatPathCache.Clear();
+            combatNavigationGuardContextKnown = false;
+            combatNavigationGuardCenter = null;
+            combatNavigationLocalContextKnown = false;
+            combatNavigationLocalCenter = null;
+            combatNavigationLocalRadius = 0d;
+            guardThreatRetreatUnavailableEntityId = 0L;
+            guardThreatRetreatUnavailableUntilMs = 0L;
+            guardThreatRetreating = false;
+            guardThreatEntityId = 0L;
             skinSuspendedForStorage = false;
             skinEmptyScanFailures = 0;
             damageResponseCombatActive = false;
@@ -91,10 +108,6 @@ namespace CompanionsMod
             CompleteSurvivalLearningObservation(DecisionLearningAction.SurvivalDamageResponse,
                 DecisionLearningOutcome.Interrupted);
             guardCombatThreatPresent = false;
-            combatTargetValidationPending = false;
-            ResetGuardCombatNoTargetGrace();
-            ResetCombatZoneNoPathGrace();
-            ClearCombatNavigationOwnership();
             cachedEscortThreatCount = 0;
             cachedEscortHasSuperiorThreat = false;
             cachedEscortHostilePresence = false;
@@ -219,7 +232,13 @@ namespace CompanionsMod
             switch (task)
             {
                 case AutonomyIntent.CorpseSalvage:
-                    return job == Job.Skin && skinTarget != null;
+                    // La pila solo reanuda un cadáver que sigue vivo como objetivo de
+                    // cosecha y permitido por el perfil. El estado temporal puede estar
+                    // más lejos por una huida/retirada, pero la autorización de suspensión
+                    // o reanudación conserva el mismo cadáver hasta poder regresar.
+                    return job == Job.Skin && skinTarget != null
+                        && IsLootableCorpse(skinTarget)
+                        && CanSkinInCurrentMode(skinTarget);
                 case AutonomyIntent.Deposit:
                     // La descarga obligatoria sigue siendo una tarea viva mientras se busca
                     // una cara accesible. No liberar el depósito solo porque aún no se abrió el inventario.
@@ -258,17 +277,15 @@ namespace CompanionsMod
                 case AutonomyIntent.WaterEscape:
                     // Mantener la propiedad durante la pequeña histéresis de salida:
                     // los flags vanilla pueden fluctuar un tick al tocar la orilla.
-                    return waterEscapeActive
-                        || ((entity.Swimming || entity.FeetInLiquid) && !IsCachedShallowWadingContact())
-                        || (swimming && !IsCachedShallowWadingContact());
+                    return waterEscapeActive || entity.Swimming || entity.FeetInLiquid || swimming;
                 case AutonomyIntent.Combat:
-                    // Guardia conserva Combat por un objetivo realmente atacable, una
-                    // represalia/retirada táctica o una ruta ya en validación; la mera
-                    // presencia de hostiles sin acceso A* no puede apropiarse del turno.
-                    return fighting || bowDrawing || damageResponseCombatActive || damageResponseFleeActive
-                        || (comp?.Role == CompanionRole.Guardian
-                            && (guardCombatThreatPresent || guardThreatRetreating))
-                        || (IsEscortCombatProfile() && cachedEscortHostilePresence);
+                    // Combat solo permanece dueño mientras exista una acción de combate
+                    // real o una retirada táctica activa del Guardia. La presencia bruta
+                    // de hostiles sin ruta bloquea tareas sensibles (p. ej. desollado),
+                    // pero no puede retener Combat ni congelar navegación/seguimiento.
+                    // damageResponseFleeActive pertenece exclusivamente a Flee.
+                    return fighting || bowDrawing || damageResponseCombatActive
+                        || (comp?.Role == CompanionRole.Guardian && guardThreatRetreating);
                 case AutonomyIntent.Flee:
                     return fleeing || damageResponseFleeActive;
                 case AutonomyIntent.Eating:
@@ -331,6 +348,22 @@ namespace CompanionsMod
                 return false;
             if (current == AutonomyIntent.NavigationRecovery && requested == AutonomyIntent.ManualPause)
                 return true;
+
+            // Durante una tormenta StormSafety conserva la propiedad de la sesión.
+            // Combat usa el mismo motor de ataque como subacción y no puede preemptar
+            // al padre; Flee/HealthRetreat tampoco pueden expulsar la protección.
+            // Al entrar, StormSafety sí puede preemptar un Combat/Flee/retirada previos.
+            if (temporalStormSafetyActive)
+            {
+                if (requested == AutonomyIntent.Flee || requested == AutonomyIntent.HealthRetreat)
+                    return false;
+                if (requested == AutonomyIntent.StormSafety
+                    && (current == AutonomyIntent.Flee || current == AutonomyIntent.HealthRetreat
+                        || current == AutonomyIntent.Combat))
+                    return true;
+                if (requested == AutonomyIntent.Combat && current == AutonomyIntent.StormSafety)
+                    return false;
+            }
 
             // Un depósito abierto debe cerrar la tapa antes de ceder ante una emergencia.
             if (current == AutonomyIntent.Deposit && IsTaskEmergency(requested))
@@ -465,8 +498,6 @@ namespace CompanionsMod
         bool TaskCoordinatorTransferCombatToFlee(string reason)
         {
             if (coordinatedTaskOwner != AutonomyIntent.Combat) return false;
-            ResetCombatZoneNoPathGrace();
-            ClearCombatNavigationOwnership();
             coordinatedTaskOwner = AutonomyIntent.Flee;
             coordinatedTaskState = CoordinatedTaskState.Active;
             coordinatedTaskOwnerSinceMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
@@ -480,8 +511,6 @@ namespace CompanionsMod
         bool TaskCoordinatorTransferFleeToCombat(string reason)
         {
             if (coordinatedTaskOwner != AutonomyIntent.Flee) return false;
-            ResetCombatZoneNoPathGrace();
-            ClearCombatNavigationOwnership();
             coordinatedTaskOwner = AutonomyIntent.Combat;
             coordinatedTaskState = CoordinatedTaskState.Active;
             coordinatedTaskOwnerSinceMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
@@ -527,6 +556,9 @@ namespace CompanionsMod
                 coordinatedSuspendedTasks.RemoveAt(i);
                 coordinatedTaskOwner = candidate;
                 coordinatedTaskState = CoordinatedTaskState.Active;
+                if (candidate == AutonomyIntent.CorpseSalvage
+                    && job == Job.Skin && skinTarget != null && IsLootableCorpse(skinTarget))
+                    skinPriorityTaskResumed = true;
                 coordinatedTaskOwnerSinceMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
                 coordinatedTaskLastReason = "reanudar tarea suspendida";
                 TaskCoordinatorTrace("RESUME " + AutonomyIntentName(candidate)
@@ -562,12 +594,12 @@ namespace CompanionsMod
                 && depPhase != DepPhase.Approach) return false;
             if (IsTaskEmergency(coordinatedTaskOwner)
                 && IsCoordinatedTaskRuntimeValid(coordinatedTaskOwner)) return false;
-            // El Guardia no desolla mientras exista un objetivo realmente atacable
-            // o una retirada defensiva vigente; hostiles inaccesibles no bloquean el trabajo.
+            // El Guardia no desolla mientras exista cualquier hostil dentro de su
+            // zona defensiva: primero concluye el combate, luego procesa los cadáveres.
             if (IsGuardWorkProfile() && guardCombatThreatPresent)
             {
                 LogCd("skin-blocked-by-combat", 15f,
-                    "pospongo desollado: el Guardia conserva prioridad mientras tenga un objetivo atacable o una defensa vigente");
+                    "pospongo desollado: el Guardia conserva prioridad de combate mientras detecte hostiles en su zona");
                 return false;
             }
             if (IsEscortCombatProfile() && cachedEscortHostilePresence)
@@ -727,7 +759,7 @@ namespace CompanionsMod
             coordinatedTaskErrorCooldown = 5f;
             string active = coordinatedTaskOwner == AutonomyIntent.None
                 ? "ninguna" : AutonomyIntentName(coordinatedTaskOwner);
-            int freeSlots = comp == null || comp.GearInventory == null ? -1 : FreeStorageSlots();
+            double freeSlots = comp == null || comp.GearInventory == null ? -1d : FreeStorageSlots();
             string position = entity == null ? "-" : entity.Pos.XYZ.ToString();
             Log("TASK-DIAG EXCEPTION: origen=" + source + "; tarea=" + active
                 + "; perfil=" + TaskCoordinatorProfileName()
@@ -770,6 +802,12 @@ namespace CompanionsMod
                 hadActiveSkin ? "continuar desollado durante " + reason : "cadáver utilizable confirmado durante " + reason))
                 return false;
 
+            // También puede reanudarse desde una liberación normal del coordinador
+            // sin pasar por TaskCoordinatorResumeSuspended. Una vez concedido el claim,
+            // los fallos A* posteriores sí pertenecen al acceso al cadáver.
+            if (hadActiveSkin && (skinSuspendedByPriority || skinSuspendedForStorage))
+                skinPriorityTaskResumed = true;
+
             bool didWork = hadActiveSkin ? TrySkin() : TrySkin(preparedCorpse, preparedStand, preparedPath);
             if (!didWork)
             {
@@ -781,6 +819,36 @@ namespace CompanionsMod
             return true;
         }
 
+        // La entrega al propietario es un destino logístico permitido para el
+        // Cosechador; no es una búsqueda de contenedor alternativo. Se comparte entre
+        // el cierre del barrido y la pausa por mochila llena para que el coordinador
+        // no retenga Deposit esperando un cofre cuando el dueño puede recibir la carga.
+        bool TaskCoordinatorTryDeliverLootToNearbyOwner(string reason)
+        {
+            if (comp == null || comp.Role != CompanionRole.Harvester
+                || comp.Order != CompanionOrder.Work || !HasLoot()
+                || ownerDeliveryRetryTimer > 0f) return false;
+
+            if (!PlayerNearSurface(out IServerPlayer nearbyOwner))
+            {
+                // Si el propietario se aleja durante una entrega ya iniciada, salir
+                // siempre de esa modalidad. Con un cofre asignado se continúa allí;
+                // sin asignación se conserva la carga y se espera intervención. No
+                // dejar Deposit en un estado mixto (deliveringToOwner + depositing).
+                if (deliveringToOwner)
+                    SwitchOwnerDeliveryToChest("el propietario dejó de estar al alcance durante la entrega");
+                return false;
+            }
+
+            if (!TaskCoordinatorTryClaim(AutonomyIntent.Deposit,
+                reason ?? "cosechador lleno; entrega al propietario", false, true)) return false;
+
+            deliveringToOwner = true;
+            DoDeliver(nearbyOwner);
+            RecordAutonomyIntent(AutonomyIntent.Deposit);
+            return true;
+        }
+
         void TickCoordinatedWork(CompanionRole role, CompanionOrder order)
         {
             storageSearchTimer = Math.Max(0f, storageSearchTimer - dtNow);
@@ -789,16 +857,9 @@ namespace CompanionsMod
                 || (lastStorageFor != null && storageNow != null && !lastStorageFor.Equals(storageNow)))
             {
                 lastStorageFor = storageNow?.Copy();
-                if (storageNow != null)
-                {
-                    var storageKey = (storageNow.X, storageNow.Y, storageNow.Z);
-                    rejectedStorageUntilMs.Remove(storageKey);
-                    storageCandidateUsedThisScan.Remove(storageKey);
-                }
                 if (plantWorkCompletionDepositPending && storageNow != null)
                     plantWorkCompletionNeedsDifferentChest = false;
                 depositBlockedUntil = 0f;
-                storageNeedsAlternativeSearch = false;
                 depositFails = 0;
                 depositFor = null;
                 depositStand = null;
@@ -813,99 +874,9 @@ namespace CompanionsMod
                     + "; se invalidan solo los datos de ruta; la asignación no fuerza depósito");
             }
 
-            // Recuperación de una asignación que quedó fuera de observación. Primero
-            // comprobamos si el chunk original volvió a cargarse; si sigue ausente,
-            // reutilizamos el buscador actual y exigimos ruta A* para un cofre alternativo.
-            if (order == CompanionOrder.Work && storageNeedsAlternativeSearch
-                && HasLoot() && storageSearchTimer <= 0f)
-            {
-                storageSearchTimer = 30f;
-                BlockPos assignedStorage = comp.StoragePos;
-                string assignedStorageReason = null;
-                bool assignedStorageAvailable = assignedStorage != null
-                    && TryGetStorageContainer(assignedStorage, out _, out assignedStorageReason);
-                bool assignedStorageRejected = assignedStorage != null
-                    && IsStorageTemporarilyRejected(assignedStorage, sapi.World.ElapsedMilliseconds);
-
-                if (assignedStorageAvailable && !assignedStorageRejected)
-                {
-                    storageNeedsAlternativeSearch = false;
-                    depositBlockedUntil = 0f;
-                    depositing = true;
-                    TaskCoordinatorLogRequest(AutonomyIntent.Deposit,
-                        "el chunk del cofre asignado volvió a estar disponible");
-                    LogCd("storage-original-reloaded", 15f,
-                        "el cofre asignado volvió a estar cargado; reanudaré la descarga en su posición original: "
-                        + assignedStorage);
-                }
-                else if (assignedStorageReason == "propietario desconectado; no puedo verificar el permiso de uso")
-                {
-                    // Sin propietario conectado no se puede autenticar ningún destino.
-                    // Conservamos la asignación y aplazamos el nuevo intento sin barrer cofres.
-                    LogCd("storage-recovery-owner-offline", 30f,
-                        "no puedo validar contenedores mientras el propietario está desconectado; conservo la asignación y reintentaré");
-                }
-                else if (assignedStorageRejected)
-                {
-                    // El contenedor existe, pero su acceso/ruta fue rechazado temporalmente.
-                    // Se conserva como respaldo y se prueban posiciones alternativas; al
-                    // expirar el cooldown o cambiar el punto de partida podrá revalidarse.
-                    if (TrySelectNearbyStorageChest(true, retainApproachRoute: false))
-                    {
-                        storageNeedsAlternativeSearch = false;
-                        depositBlockedUntil = 0f;
-                        depositing = true;
-                        TaskCoordinatorLogRequest(AutonomyIntent.Deposit,
-                            "el cofre asignado está en cooldown de acceso; seleccioné otro contenedor validado");
-                    }
-                    else
-                    {
-                        LogCd("storage-rejected-rescan", 30f,
-                            "el cofre asignado sigue temporalmente rechazado; conservo su posición y continuaré buscando alternativas");
-                    }
-                }
-                else if (assignedStorage == null
-                    || (assignedStorageReason != "el chunk del cofre todavía no está cargado"
-                        && assignedStorageReason != "el cofre está en otra dimensión"))
-                {
-                    // El destino dejó de existir o ya no es utilizable, no solo invisible.
-                    // En ese caso lo retiramos y dejamos que la búsqueda normal lo sustituya.
-                    comp.ClearStorage();
-                    lastStorageFor = null;
-                    storageNeedsAlternativeSearch = false;
-                    depositBlockedUntil = 0f;
-                    if (TrySelectNearbyStorageChest(false, retainApproachRoute: false))
-                    {
-                        depositing = true;
-                        TaskCoordinatorLogRequest(AutonomyIntent.Deposit,
-                            "el contenedor asignado dejó de ser válido; seleccioné otro almacenamiento accesible");
-                    }
-                    else
-                    {
-                        storageSearchTimer = 30f;
-                        LogCd("storage-invalid-rescan", 20f,
-                            "el contenedor asignado dejó de ser válido; conservaré el botín y volveré a buscar");
-                    }
-                }
-                else if (TrySelectNearbyStorageChest(true, retainApproachRoute: false))
-                {
-                    storageNeedsAlternativeSearch = false;
-                    depositBlockedUntil = 0f;
-                    depositing = true;
-                    TaskCoordinatorLogRequest(AutonomyIntent.Deposit,
-                        "el cofre asignado no está cargado; usar otro contenedor validado");
-                    Log("el cofre asignado no está cargado; seleccioné un destino alternativo con acceso A*");
-                }
-                else
-                {
-                    LogCd("storage-alternative-not-found", 30f,
-                        "no encontré otro cofre cargado y accesible; conservo el cofre original como respaldo y reintentaré en 30 s");
-                }
-            }
-
             // El cierre de una orden de corte de hierba tiene que vaciar la mochila aunque
             // aún queden muchos espacios libres. Este flujo conserva el botín si no hay
-            // cofre, reintenta la búsqueda y solo libera al compañero tras descargarlo.
+            // cofre asignado o el asignado no admite la carga; nunca busca sustitutos.
             if (order == CompanionOrder.Work && plantWorkCompletionDepositPending
                 && !(job == Job.Skin && coordinatedTaskOwner == AutonomyIntent.CorpseSalvage))
             {
@@ -916,19 +887,29 @@ namespace CompanionsMod
                     return;
                 }
 
-                if (depositBlockedUntil <= 0f && storageSearchTimer <= 0f
-                    && (comp.StoragePos == null || plantWorkCompletionNeedsDifferentChest))
+                if (comp.StoragePos == null)
                 {
-                    storageSearchTimer = 30f;
-                    bool selected = TrySelectNearbyStorageChest(plantWorkCompletionNeedsDifferentChest);
-                    if (!selected)
+                    // No sustituir la asignación ausente por otro contenedor. Pero si
+                    // el dueño está junto al Cosechador, usar la entrega al inventario
+                    // del jugador ya existente permite finalizar sin bloquear el perfil.
+                    if (!depositing && TaskCoordinatorTryDeliverLootToNearbyOwner(
+                        "cierre de corte de hierba sin cofre asignado; dueño cercano"))
                     {
-                        LogCd("harvest-completion-no-chest", 30f,
-                            plantWorkCompletionNeedsDifferentChest
-                                ? "el cofre actual no admite todo el botín y no encontré otro contenedor; conservaré lo restante"
-                                : "el corte de hierba terminó, pero no encontré un cofre cercano; conservaré el botín y volveré a buscar");
-                        Say("msg-no-storage-chest-nearby", 120);
+                        LogWorkDiagnostic(role, order);
+                        return;
                     }
+                    plantWorkCompletionNeedsDifferentChest = false;
+                    depositing = false;
+                    Say("msg-storage-assign-required", 120);
+                }
+                else if (plantWorkCompletionNeedsDifferentChest)
+                {
+                    // El cofre asignado no admitió toda la carga: no sustituirlo por uno
+                    // cercano. El sobrante permanece en la mochila hasta que se vacíe o
+                    // el jugador asigne explícitamente otro contenedor.
+                    plantWorkCompletionNeedsDifferentChest = false;
+                    depositing = false;
+                    Say("msg-storage-full", 120);
                 }
 
                 if (!plantWorkCompletionNeedsDifferentChest
@@ -977,10 +958,9 @@ namespace CompanionsMod
             // pero no se le quita el movimiento hasta que la tarea activa ceda el control.
             if (order == CompanionOrder.Work && HasLoot())
             {
-                if (comp.StoragePos == null && FreeStorageSlots() <= 2 && storageSearchTimer <= 0f)
+                if (comp.StoragePos == null && FreeStorageSlots() <= 2 && HasLoot())
                 {
-                    storageSearchTimer = 30f;
-                    TrySelectNearbyStorageChest(false, retainApproachRoute: false);
+                    Say("msg-storage-assign-required", 120);
                 }
             }
             else if (!HasLoot())
@@ -1070,11 +1050,21 @@ namespace CompanionsMod
             // puede tomar el control. Si no existe cofre, conserva el objetivo y espera.
             if (skinSuspendedForStorage && FreeStorageSlots() < 2)
             {
+                // La suspensión por capacidad no debe ocultar la entrega al dueño que
+                // ya existe para el Cosechador. Si está cerca, vaciamos parte de la carga
+                // por el mismo coordinador y luego reanudamos el cadáver conservado.
+                if (!depositing && TaskCoordinatorTryDeliverLootToNearbyOwner(
+                    "desollado suspendido por capacidad; entregar al dueño cercano"))
+                {
+                    LogWorkDiagnostic(role, order);
+                    return;
+                }
+
                 if (order == CompanionOrder.Work && HasLoot() && comp.StoragePos == null
                     && storageSearchTimer <= 0f)
                 {
                     storageSearchTimer = 30f;
-                    TrySelectNearbyStorageChest(false);
+                    Say("msg-storage-assign-required", 120);
                 }
 
                 if (!depositing && depositBlockedUntil <= 0f && HasLoot() && CanDeposit())

@@ -22,12 +22,13 @@ namespace CompanionsMod
         const int MaxTreeBlocks = 150;
         const int TreeSearchColumnsPerTick = 28;
         const int TreeSearchCandidateChecksPerTick = 256;
-        const int StorageSearchRadius = 40; // búsqueda de cofres independiente del radio del trabajo (máximo de trabajo: 25)
-        const int StorageSearchVerticalRange = 16;
         const float BowDrawDuration = 1.0f;       // Duración de tensado solicitada: 1 segundo.
         const float BowReleaseCooldown = 0.55f;  // Deja terminar bowhit antes del siguiente tensado.
         const float HealthRetreatStart = 0.45f;
         const float HealthRetreatResume = 0.80f;
+        // La comida y la medicina ordinarias solo se activan por debajo del 70 %.
+        // HealthRetreat conserva su propia ventana de recuperación hasta el 80 %.
+        const float SurvivalNeedsStartFraction = 0.70f;
         const int MaxHostilesWithCombatSupport = 3;
         const float OwnerDeliveryRetryDelay = 20f;
         const float CombatSleepGraceSeconds = 12f;
@@ -79,11 +80,10 @@ namespace CompanionsMod
         EnumTool? grassCutToolType;
         Vec3d jobStand;
         bool depositing, sleeping, bedTrip, fleeing, fighting, retreating;
-        int depositStandFailStreak;
         bool sleepRestoreChecked, sleepRestoredFromSave;
         bool knockoutPaused;
-        // Solo representa combate atacable del Guardia (disparo válido o ruta A* confirmada);
-        // la presencia de hostiles sin acceso no cambia el trabajo ni el equipo secundario.
+        // El Guardia conserva el turno defensivo mientras queden hostiles en su zona,
+        // incluso si todos están en espera de una nueva validación de acceso.
         bool guardCombatThreatPresent;
         float combatSleepHoldTimer;
         Vec3d sleepReturn;
@@ -100,6 +100,11 @@ namespace CompanionsMod
         float guardPostCombatPause, guardWaypointPause, guardInterestScan, guardReturnRetry;
         bool guardThreatRetreating;
         long guardThreatEntityId;
+        // Si A* no logra ejecutar la retirada táctica, no insistir indefinidamente
+        // contra el mismo enemigo. Durante una ventana breve el Guardia mantiene la
+        // defensa con su equipo actual y vuelve a evaluar la retirada después.
+        long guardThreatRetreatUnavailableEntityId;
+        long guardThreatRetreatUnavailableUntilMs;
         Vec3d guardWaypoint;
         BlockPos guardWaypointInterest;
         // Visitas aleatorias del guardián a su hogar o cama.
@@ -120,26 +125,12 @@ namespace CompanionsMod
         float depTimer;
         int depositFails;
         float depositBlockedUntil, storageSearchTimer;
-        bool storageNeedsAlternativeSearch;
         float ownerDeliveryRetryTimer, ownerDeliveryRouteWait;
         Vec3d depositStand;
         List<PathStep> depositApproachPath;
         Vec3d depositApproachOrigin;
         BlockPos depositFor, lastStorageFor;
         readonly HashSet<int> depSkipped = new HashSet<int>();
-
-        // Caché de candidatos de almacenamiento por posición física. Dos cofres que
-        // comparten inventario se conservan como candidatos separados porque sus caras
-        // transitables pueden ser distintas. La validez se reevalúa antes de cada ruta.
-        readonly Dictionary<(int x, int y, int z), (long untilMs, bool routeDependent)> rejectedStorageUntilMs =
-            new Dictionary<(int x, int y, int z), (long untilMs, bool routeDependent)>();
-        readonly HashSet<(int x, int y, int z)> storageCandidateUsedThisScan =
-            new HashSet<(int x, int y, int z)>();
-        List<(BlockPos pos, bool empty, bool locked, int fitStacks, double distanceSq, string blockCode, int slots)> storageCandidateCache;
-        int storageCandidateCursor;
-        BlockPos storageCandidateScanOrigin;
-        long storageCandidateScanAtMs, storageCandidateNextRescanMs;
-        int storageCandidateScanDimension = int.MinValue;
 
         // ---- temporizadores ----
         float scanTimer, actionCd, idleCd, healCd, blockedUntil, logTimer, fleeTimer, roamCd, jumpTimer;
@@ -164,26 +155,17 @@ namespace CompanionsMod
         float bowDrawElapsed, bowReloadTimer, offhandScanCd, combatPathScanCd;
         float bowPositionScanCd;
         bool combatTargetValidationPending;
-        bool combatZoneNoPathGraceActive;
-        long combatZoneNoPathSinceMs;
-        long combatZoneRetryAtMs;
-        long combatZoneNoPathThreatEntityId;
-        bool guardCombatNoTargetGraceActive;
-        long guardCombatNoTargetSinceMs;
-        // Identidad del objetivo dueño de la ruta A* de combate actualmente ejecutada.
-        // Se registra al entregar una ruta al seguidor compartido, también cuando el
-        // grafo mixto tierra/agua está habilitado. No es una segunda ruta ni una caché A*.
-        long combatNavigationTargetEntityId;
-        Vec3d combatNavigationTargetPosition;
-        Vec3d combatNavigationStand;
-        bool combatNavigationTargetInWater;
-        bool combatNavigationAllowsWaterTraversal;
-        bool combatNavigationContainsWaterSteps;
-        long bowMeleeFallbackTargetEntityId;
+        // Contexto espacial de la ruta de combate activa. Debe sobrevivir entre ticks
+        // para que PlanPath/Replan y OnNavFail usen el mismo filtro con que TryFight
+        // validó el acceso (puesto normal frente a defensa local/daño/tormenta).
+        bool combatNavigationGuardContextKnown;
+        BlockPos combatNavigationGuardCenter;
+        bool combatNavigationLocalContextKnown;
+        Vec3d combatNavigationLocalCenter;
+        double combatNavigationLocalRadius;
         // Diagnóstico por transición: permite saber si el guardia vuelve al mismo
         // hostil, cambia de objetivo o pierde repetidamente un objetivo inaccesible.
         long combatDiagnosticTargetEntityId, combatDiagnosticTargetStartedMs;
-        long combatTargetPathFailureEntityId, combatTargetPathFailureSinceMs;
         // Al interrumpir un foco distante por daño real, se conserva ese EntityId para
         // retomarlo después de resolver al atacante cercano si continúa vivo y accesible.
         long deferredCombatTargetEntityId;
@@ -206,25 +188,27 @@ namespace CompanionsMod
         int combatShieldSourceSlotIndex = -1, combatShieldStashSlotIndex = -1;
         bool combatOffhandWasEmpty;
         Vec3d bowFiringStand;
-        // Un fallo A* negativo sin arco/munición describe la posición observada del hostil.
-        // Si ese mismo objetivo se desplaza materialmente, se permite revalidar el nuevo acceso.
-        const double CombatNegativePathMoveInvalidationDistance = 3.0d;
-        const double CombatActiveMeleeRouteTargetDriftDistance = 4.5d;
-
         struct CombatPathCacheEntry
         {
             public bool Safe;
-            // True solo cuando la búsqueda A* terminó de evaluar sus candidatas sin ruta.
-            // Los fallos de movimiento y búsquedas incompletas conservan su gracia original.
+            // True solo cuando A* terminó de evaluar sus candidatas sin ruta. Los fallos
+            // incompletos también reciben backoff, pero nunca retienen Combat sin ruta.
             public bool AStarSearchComplete;
             public Vec3d Stand;
             public Vec3d TargetPosition;
-            public bool TargetInWater;
+            // A* negativo depende del punto de partida. No reutilizarlo si el
+            // compañero se desplazó a una zona desde la que el objetivo podría ser accesible.
+            public Vec3d SearchOrigin;
             public Vec3d RouteOrigin;
             public List<PathStep> Route;
             public bool RadiusConstrained;
             public int RadiusCenterX, RadiusCenterY, RadiusCenterZ;
             public float GuardRadius;
+            // La defensa de tormenta y Escolta también tienen una burbuja móvil/local.
+            // Un fallo dentro de esa burbuja no debe reutilizarse como inaccesibilidad global.
+            public bool LocalRadiusConstrained;
+            public double LocalCenterX, LocalCenterY, LocalCenterZ;
+            public double LocalRadius;
             public int FailureCount;
             public long RetryAtMs;
         }
@@ -263,6 +247,13 @@ namespace CompanionsMod
         // Solo permite salir del territorio mientras existe un desollado validado.
         // ResetJobKeepNav limpia el estado y habilita el retorno normal al puesto.
         bool guardSkinExcursion;
+        // Mantiene el cadáver/progreso cuando una prioridad superior interrumpe
+        // temporalmente el desollado. Se limpia solo al terminar/cancelar el trabajo.
+        bool skinSuspendedByPriority;
+        // Distingue la pausa de una tarea ya reanudada: mientras está suspendida,
+        // un fallo A* pertenece a la prioridad superior; una vez reanudada, un fallo
+        // de acceso sí puede registrar el cadáver como inaccesible.
+        bool skinPriorityTaskResumed;
         // Registro temporal compartido de fallos de acceso a cadáveres.
         // Cada fallo cuenta una vez por comprobación de ruta o bloqueo real, nunca por tick.
         struct CorpseAccessFailure
@@ -298,10 +289,9 @@ namespace CompanionsMod
         // ---- navegación acuática integrada en A* ----
         bool swimming;
         bool waterEscapeActive;
+        long waterEscapeStartedAtMs = -1L;
         float waterDryTimer;
         int waterDrySamples;
-        long aquaticCombatOpportunityTargetEntityId;
-        long aquaticCombatOpportunityUntilMs;
 
         // ---- estado visual de tapa de cofre y fallback para contenedores no vanilla ----
         BlockPos lidPos;
@@ -326,6 +316,8 @@ namespace CompanionsMod
             SaveCoordinatorTerrainLearning();
             ResetAll();
             worldAwareness.Clear();
+            worldLearningContextCache.Clear();
+            ClearTerrainColumnCaches();
         }
 
         /// <summary>
@@ -548,6 +540,7 @@ namespace CompanionsMod
             // Todavía no decide rutas ni altera prioridades laborales.
             TickWorldAwareness();
             TickPendingBowAimShots();
+            TickHeldItemResync(dt);
 
             navStartRetryTimer = Math.Max(0f, navStartRetryTimer - dt);
             attackLogCd -= dt; dangerLogCd -= dt; scanTimer -= dt; actionCd -= dt; idleCd -= dt;
@@ -662,7 +655,8 @@ namespace CompanionsMod
             }
             // Si el dueño acaba de introducir comida, no conservamos el cooldown de
             // un intento anterior que terminó sin alimentos: debe comer antes de trabajar.
-            if (!hadFoodBeforeHungerTick && HasFood() && satLocal < EntityBehaviorCompanion.MaxSaturation * 0.80f)
+            if (!hadFoodBeforeHungerTick && HasFood()
+                && satLocal < EntityBehaviorCompanion.MaxSaturation * SurvivalNeedsStartFraction)
             {
                 eating = true;
                 eatCd = 0;
@@ -707,7 +701,7 @@ namespace CompanionsMod
 
             // Comer obtiene su turno antes de reanudar la profesión.
             bool eatingActionReady = eating && satLocal >= 0
-                && satLocal < EntityBehaviorCompanion.MaxSaturation * 0.80f && HasFood();
+                && satLocal < EntityBehaviorCompanion.MaxSaturation * SurvivalNeedsStartFraction && HasFood();
             if (eatingActionReady
                 && TaskCoordinatorTryClaim(AutonomyIntent.Eating, "comer antes de reanudar la profesión"))
             {
@@ -1240,7 +1234,6 @@ namespace CompanionsMod
             failRequested = false;
             directMode = false;
             navTarget = null;
-            ClearCombatNavigationOwnership();
             navAge = progTimer = noProgress = 0;
             ClearPathState();
             if (climbingAnim) StopWalkAnim();
@@ -1293,7 +1286,8 @@ namespace CompanionsMod
             guardVisitResumePatrol = false;
             guardThreatRetreating = false;
             guardThreatEntityId = 0;
-            bowMeleeFallbackTargetEntityId = 0;
+            guardThreatRetreatUnavailableEntityId = 0L;
+            guardThreatRetreatUnavailableUntilMs = 0L;
             guardVisitTimer = -1f;
             ResetJob();
             TaskCoordinatorResetForSession("nueva sesión de rol/orden");
@@ -1441,13 +1435,11 @@ namespace CompanionsMod
             if (swimAnimOn) { swimAnimOn = false; StopAnim("swim"); }
             swimming = false;
             waterEscapeActive = false;
+            waterEscapeStartedAtMs = -1L;
             waterEscapeRouteActive = false;
             waterEscapeRetryTimer = 0f;
             waterAscendPulseCooldown = 0f;
             ResetWaterExitRetryState();
-            waterExitRejectedShoreX = int.MinValue;
-            waterExitRejectedShoreZ = int.MinValue;
-            waterExitRejectedShoreUntilMs = 0L;
             ResetWaterExitSearch();
             waterRouteKind = WaterRouteKind.None;
             waterDryTimer = 0f;
@@ -1494,7 +1486,10 @@ namespace CompanionsMod
         {
             ResetTreeSearch();
             if (depPhase != DepPhase.Approach) AbortDeposit();
-            if (job != Job.None || navigating) ResetJob();
+            // Una espera segura no debe borrar el cadáver seleccionado si el coordinador
+            // ya suspendió CorpseSalvage por hambre, retirada médica o una emergencia.
+            if (!SuspendSkinForPriorityInterruption("espera en posición segura")
+                && (job != Job.None || navigating)) ResetJob();
             if (sleeping) WakeUp();
             SetHeld(null);
         }
@@ -1576,23 +1571,12 @@ namespace CompanionsMod
         /// <summary>true si debe seguir con lo suyo; false si ya se ocupó de la mochila (llevarla al cofre o esperar).</summary>
         bool BagOk()
         {
-            bool bagThresholdReached = FreeStorageSlots() <= 2;
+            bool bagThresholdReached = FreeStorageSlots() <= 2d;
 
-            // Si no hay destino confirmado, no esperamos a que el inventario llegue a
-            // cero espacios para iniciar la búsqueda. Si el destino guardado está en un
-            // chunk sin cargar, buscamos otro cofre visible sin borrar la asignación de respaldo.
-            if (bagThresholdReached && HasLoot()
-                && (comp.StoragePos == null || storageNeedsAlternativeSearch)
-                && storageSearchTimer <= 0f)
-            {
-                storageSearchTimer = 30f;
-                bool forceDifferent = comp.StoragePos != null;
-                if (TrySelectNearbyStorageChest(forceDifferent, retainApproachRoute: false))
-                {
-                    storageNeedsAlternativeSearch = false;
-                    depositBlockedUntil = 0f;
-                }
-            }
+            // No se descubren cofres cercanos automáticamente: el destino solo puede
+            // ser el que el jugador asignó a este compañero.
+            if (bagThresholdReached && HasLoot() && comp.StoragePos == null)
+                Say("msg-storage-assign-required", 120);
 
             if (depositing || bagThresholdReached)
             {
@@ -1611,9 +1595,9 @@ namespace CompanionsMod
                 }
 
                 depositing = false;
-                if (FreeStorageSlots() <= 0)
+                if (FreeStorageSlots() <= 0d)
                 {
-                    Say(comp.StoragePos == null ? "msg-bag-full" : "msg-chest-unreachable", 120);
+                    Say(comp.StoragePos == null ? "msg-storage-assign-required" : "msg-storage-full", 120);
                     Hold();
                     return false;
                 }
@@ -1704,7 +1688,7 @@ namespace CompanionsMod
                     depositing = false;
                     PlayOnce("placeblock", 0.5f);
                     Say("msg-delivered", 60);
-                    if (FreeStorageSlots() > 2)
+                    if (FreeStorageSlots() > 2d)
                     {
                         deliveringToOwner = false;
                         ownerDeliveryRetryTimer = 0f;
@@ -1744,18 +1728,10 @@ namespace CompanionsMod
                 return;
             }
 
-            // Un destino guardado puede faltar o estar temporalmente bloqueado.
-            // La búsqueda reutiliza el radio ya establecido de 40 bloques.
-            if (comp.StoragePos == null)
-            {
-                storageSearchTimer = 0f;
-                if (!TrySelectNearbyStorageChest(false)) storageSearchTimer = 30f;
-            }
-            else if (depositBlockedUntil > 0f)
-            {
-                storageSearchTimer = 0f;
-                TrySelectNearbyStorageChest(true);
-            }
+            // No se sustituyen contenedores asignados por proximidad. Si falta la
+            // asignación o está bloqueada, conservar la carga y pedir intervención.
+            if (comp.StoragePos == null) storageSearchTimer = 0f;
+            else if (depositBlockedUntil > 0f) storageSearchTimer = 0f;
 
             depositing = HasLoot() && CanDeposit();
             if (depositing)
@@ -1770,7 +1746,7 @@ namespace CompanionsMod
                 depositing = false;
                 Log("no puedo alcanzar al propietario y no hay un cofre utilizable ahora; conservo los objetos y reintentaré más tarde; causa="
                     + (reason ?? "sin ruta o contenedor válido"));
-                Say("msg-chest-unreachable", 120);
+                Say(comp.StoragePos == null ? "msg-storage-assign-required" : "msg-chest-unreachable", 120);
             }
         }
 
@@ -2977,7 +2953,7 @@ namespace CompanionsMod
                     "no puedo iniciar el desollado: el acompañante no lleva un cuchillo utilizable en su inventario");
                 return false;
             }
-            if (FreeStorageSlots() < 2)
+            if (FreeStorageSlots() < 2d)
             {
                 LogCd("skin-guard-no-capacity", 30f,
                     "pospongo el desollado: hacen falta al menos dos espacios libres en el inventario");
@@ -3018,14 +2994,21 @@ namespace CompanionsMod
         bool CanSkinInCurrentMode(Entity corpse)
         {
             if (corpse == null) return false;
+            bool sameSuspendedTarget = (skinSuspendedByPriority || skinPriorityTaskResumed
+                || skinSuspendedForStorage) && job == Job.Skin && skinTarget == corpse;
 
             if (comp.Order == CompanionOrder.Follow)
             {
                 Entity owner = (sapi.World.PlayerByUid(comp.OwnerUid) as IServerPlayer)?.Entity;
                 if (owner == null) return false;
 
-                // En Escolta solo aprovecha cadáveres realmente cercanos. Si el dueño
-                // empieza a alejarse, la tarea se cancela y DoFollow recupera prioridad.
+                // En Follow, una selección nueva debe estar realmente cerca del NPC
+                // y del dueño. Si ya había un cadáver seleccionado y una prioridad
+                // superior lo suspendió, permitimos volver a ese mismo objetivo siempre
+                // que siga dentro de la burbuja del dueño; no se pierde por la distancia
+                // temporal que produjo una huida/retirada médica.
+                if (sameSuspendedTarget)
+                    return owner.Pos.XYZ.DistanceTo(corpse.Pos.XYZ) <= 12.0;
                 return entity.Pos.XYZ.DistanceTo(owner.Pos.XYZ) <= 10.0
                     && entity.Pos.XYZ.DistanceTo(corpse.Pos.XYZ) <= 5.0
                     && owner.Pos.XYZ.DistanceTo(corpse.Pos.XYZ) <= 12.0;
@@ -3033,12 +3016,41 @@ namespace CompanionsMod
 
             if (IsGuardWorkProfile())
             {
-                bool alreadyOnExcursion = guardSkinExcursion && job == Job.Skin && skinTarget == corpse;
+                bool alreadyOnExcursion = (guardSkinExcursion || sameSuspendedTarget)
+                    && job == Job.Skin && skinTarget == corpse;
                 return (alreadyOnExcursion || InsideGuardRadius(entity.Pos.XYZ, PatrolCenter()))
-                    && entity.Pos.XYZ.DistanceTo(corpse.Pos.XYZ) <= 20.0;
+                    && (sameSuspendedTarget || entity.Pos.XYZ.DistanceTo(corpse.Pos.XYZ) <= 20.0);
             }
 
             return comp.Order == CompanionOrder.Work;
+        }
+
+        /// <summary>
+        /// Detiene solamente el movimiento/equipo del desollado cuando una tarea de mayor
+        /// prioridad toma el coordinador. No borra skinTarget ni el tiempo ya invertido.
+        /// </summary>
+        bool SuspendSkinForPriorityInterruption(string reason)
+        {
+            if (job != Job.Skin || skinTarget == null || !IsLootableCorpse(skinTarget))
+                return false;
+
+            skinSuspendedByPriority = true;
+            skinPriorityTaskResumed = false;
+            if (IsGuardWorkProfile())
+            {
+                // El objetivo ya fue validado para una excursión del Guardia. Una retirada
+                // puede sacarlo momentáneamente del círculo del puesto; conservar el mismo
+                // cadáver autoriza el regreso una vez que la amenaza haya sido resuelta.
+                guardSkinExcursion = true;
+            }
+            SetHeld(null);
+            StopNav();
+            LogCd("skin-priority-suspend-" + skinTarget.EntityId, 3f,
+                "suspendo desollado por " + (reason ?? "prioridad superior")
+                + "; conservo cadáver=" + skinTarget.EntityId
+                + " y progreso=" + skinElapsed.ToString("0.0")
+                + "/" + skinDuration.ToString("0.0") + " s");
+            return true;
         }
 
         /// <summary>
@@ -3112,7 +3124,7 @@ namespace CompanionsMod
                 return false;
             }
 
-            if (FreeStorageSlots() < 2)
+            if (FreeStorageSlots() < 2d)
             {
                 if (job == Job.Skin && !skinSuspendedForStorage)
                 {
@@ -3368,6 +3380,14 @@ namespace CompanionsMod
                     if (previousFocus != null && previousFocus.Alive
                         && previousFocus.EntityId != foe.EntityId)
                     {
+                        // Si estamos retomando el foco que había quedado pospuesto,
+                        // primero retiramos esa reserva antigua y después posponemos el
+                        // foco que acabamos de abandonar. DeferCombatTarget conserva por
+                        // diseño una reserva viva; sin este orden, la reserva antigua
+                        // se protegía a sí misma, luego se borraba al retomarla y dejaba
+                        // libre otra vez el cambio entre los mismos dos atacantes.
+                        if (deferredCombatTargetEntityId == foe.EntityId)
+                            ClearDeferredCombatTarget("retomé el foco anterior y transfiero la reserva al objetivo que acabo de interrumpir");
                         DeferCombatTarget(previousFocus, now);
                         RecordCombatTargetPriorityOutcomeOnce(foe, previousFocus);
                         Log("combate: priorizo al atacante que me hizo daño; id=" + foe.EntityId
@@ -3389,7 +3409,6 @@ namespace CompanionsMod
 
                 combatDiagnosticTargetEntityId = foe.EntityId;
                 combatDiagnosticTargetStartedMs = now;
-                ClearCombatTargetPathFailure();
                 combatDiagnosticTargetCode = code;
             }
 
@@ -3428,12 +3447,24 @@ namespace CompanionsMod
         {
             if (combatDiagnosticTargetEntityId == 0) return;
             long now = sapi?.World?.ElapsedMilliseconds ?? 0L;
-            if (IsGuardWorkProfile() && !string.IsNullOrEmpty(reason)
-                && reason.IndexOf("A* agotó las posiciones de ataque", StringComparison.Ordinal) >= 0)
+            if (IsGuardWorkProfile() && !string.IsNullOrEmpty(reason))
             {
+                // No perder definitivamente el foco del Guardia por una búsqueda
+                // incompleta o por un tick en el que el selector no devolvió el hostil:
+                // el A* puede necesitar otro presupuesto o el enemigo puede reaparecer
+                // tras moverse. TryGetDeferredCombatTarget descarta este foco solo cuando
+                // A* completa una búsqueda negativa en el mismo contexto espacial.
                 Entity temporarilyUnreachable = sapi?.World?.GetEntityById(combatDiagnosticTargetEntityId);
-                if (temporarilyUnreachable != null && temporarilyUnreachable.Alive
-                    && IsHostile(temporarilyUnreachable))
+                bool hasIncompleteCachedSearch = combatPathCache.TryGetValue(
+                    combatDiagnosticTargetEntityId, out CombatPathCacheEntry cachedFailure)
+                    && !cachedFailure.Safe && !cachedFailure.AStarSearchComplete
+                    && cachedFailure.RetryAtMs > now;
+                bool transientAccessFailure = hasIncompleteCachedSearch
+                    || reason.IndexOf("A* no confirmó", StringComparison.OrdinalIgnoreCase) >= 0
+                    || reason.IndexOf("escaneo actual no devolvió", StringComparison.OrdinalIgnoreCase) >= 0
+                    || reason.IndexOf("sin presupuesto A*", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (transientAccessFailure && temporarilyUnreachable != null
+                    && temporarilyUnreachable.Alive && IsHostile(temporarilyUnreachable))
                     DeferCombatTarget(temporarilyUnreachable, now);
             }
             long trackedMs = Math.Max(0L, now - combatDiagnosticTargetStartedMs);
@@ -3448,11 +3479,60 @@ namespace CompanionsMod
             combatDiagnosticTargetEntityId = 0;
             combatDiagnosticTargetStartedMs = 0L;
             flyingMeleeTargetEntityId = 0L;
-            ClearCombatTargetPathFailure();
             combatDiagnosticTargetCode = null;
             combatDiagnosticTargetLastPosition = null;
             combatDiagnosticTargetLastApproach = null;
             combatDiagnosticTargetLastDistance = 0d;
+        }
+
+        bool HasGuardHostilePresenceInZone()
+        {
+            if (!IsGuardWorkProfile() || sapi?.World == null || entity?.Pos == null) return false;
+
+            BlockPos guardCenter = IsGuardSkinExcursionActive() ? null : PatrolCenter();
+            float radius = IsGuardSkinExcursionActive() ? 9f : comp.GuardianRadius;
+            Entity[] nearby = sapi.World.GetEntitiesAround(entity.Pos.XYZ, radius, radius, e => IsHostile(e));
+            if (nearby == null || nearby.Length == 0) return false;
+
+            double maxDistanceSq = radius * radius;
+            foreach (Entity candidate in nearby)
+            {
+                if (!IsHostile(candidate) || candidate.Pos.Dimension != entity.Pos.Dimension) continue;
+                double dx = entity.Pos.X - candidate.Pos.X;
+                double dy = entity.Pos.Y - candidate.Pos.Y;
+                double dz = entity.Pos.Z - candidate.Pos.Z;
+                if (dx * dx + dy * dy + dz * dz > maxDistanceSq) continue;
+                if (guardCenter != null && !InsideGuardRadius(candidate.Pos.XYZ, guardCenter)) continue;
+
+                // Esta función informa presencia para seguridad (bloquear desollado,
+                // sueño y rescate), no elegibilidad de combate. Un hostil sin ruta sigue
+                // existiendo dentro de la zona, pero FindNearestCombatTarget lo omite por
+                // EntityId/backoff y no concede Combat por esta señal.
+                if (IsKnownUnreachableCombatTarget(candidate, guardCenter, allowUnrestrictedSearch: true))
+                {
+                    LogCd("guard-zone-unreachable-" + candidate.EntityId, 15f,
+                        "mantengo la alerta de presencia de " + candidate.Code + " (id="
+                        + candidate.EntityId + "), pero no reclamo Combat porque su acceso está en backoff");
+                    return true;
+                }
+
+                if (IsFlyingCombatTarget(candidate)
+                    && !HasCombatBowAndAmmo()
+                    && !IsMeleeReachableCombatTarget(candidate, Math.Sqrt(dx * dx + dy * dy + dz * dz))
+                    && !IsFlyingMeleeApproachable(candidate, Math.Sqrt(dx * dx + dy * dy + dz * dz)))
+                {
+                    CacheTemporarilyUnengageableCombatTarget(candidate, 7000L, guardCenter);
+                    LogCd("guard-zone-flying-no-bow-" + candidate.EntityId, 20f,
+                        "mantengo la alerta de presencia de " + candidate.Code
+                        + ", pero no reclamo Combat: vuela fuera del alcance melee y no tengo arco con flechas");
+                    return true;
+                }
+
+                // Cualquier hostil dentro del volumen sigue bloqueando tareas sensibles;
+                // solo el selector con acceso/ruta positiva puede obtener el foco Combat.
+                return true;
+            }
+            return false;
         }
 
         Entity FindImmediateSleepingCombatTarget(Vec3d center, float horRange, float vertRange,
@@ -3537,19 +3617,32 @@ namespace CompanionsMod
             return count;
         }
 
-        // La ruta de combate puede ser melee, arco o un recorrido del grafo mixto
-        // tierra/agua. La retención usa la identidad registrada al instalar la ruta A*,
-        // no la rama de equipo que haya seleccionado el último tick.
-
         bool TryFight(bool stormDefense = false, bool damageResponse = false, Entity preferredThreat = null)
         {
             combatTargetValidationPending = false;
+            combatNavigationLocalContextKnown = false;
+            combatNavigationLocalCenter = null;
+            combatNavigationLocalRadius = 0d;
             // El llamador decide si "Seguirme" es solo seguimiento (Guardia), si
             // debe proteger en Escolta o si la tormenta exige defensa cercana universal.
             bool recollectionDefense = comp.Role == CompanionRole.Harvester
                 && comp.Order == CompanionOrder.Work && comp.RecollectionCloseDefense;
             bool closeDefense = recollectionDefense || stormDefense;
-            if (recollectionDefense && (fleeing || damageResponseFleeActive) && recollectionDefenseFleeRequested
+            // La defensa cercana del Recolector conserva el punto de trabajo desde el
+            // que comenzó este combate. No se recentra cada tick: eso permitiría que
+            // una persecución de arco/melee arrastrara progresivamente al NPC fuera
+            // del área de cosecha. El ancla se libera al terminar la sesión.
+            if (recollectionDefense)
+            {
+                if (!fighting || combatSessionDefenseAnchor == null)
+                    combatSessionDefenseAnchor = entity.Pos.XYZ.Clone();
+            }
+            else
+            {
+                combatSessionDefenseAnchor = null;
+            }
+            if (!stormDefense && !temporalStormSafetyActive && recollectionDefense
+                && (fleeing || damageResponseFleeActive) && recollectionDefenseFleeRequested
                 && recollectionDefenseRetreatUnavailableUntilMs <= (sapi?.World?.ElapsedMilliseconds ?? 0L)
                 && (recollectionDefenseFleeHoldTimer > 0f
                     || CountHostilesWithin(entity.Pos.XYZ, 6.0) > 1))
@@ -3560,23 +3653,96 @@ namespace CompanionsMod
                 return false;
             }
             bool escort = !stormDefense && IsEscortCombatProfile();
+            // La caché negativa debe usar el mismo contexto espacial que la búsqueda
+            // que seleccionó el objetivo. Solo la defensa normal del puesto está limitada
+            // al centro/radio de patrulla; daño, tormenta, Escolta, recolección y excursión
+            // defensiva usan su burbuja local sin restricción de puesto.
+            BlockPos combatSearchGuardCenter = !stormDefense
+                && !(damageResponse || damageResponseCombatActive)
+                && !escort && !recollectionDefense && !IsGuardSkinExcursionActive()
+                && IsGuardWorkProfile() ? PatrolCenter() : null;
+            combatNavigationGuardContextKnown = true;
+            combatNavigationGuardCenter = combatSearchGuardCenter?.Copy();
             Entity ownerEnt = (escort || stormDefense)
                 ? (sapi.World.PlayerByUid(comp.OwnerUid) as IServerPlayer)?.Entity
                 : null;
             bool stormOwnerJoined = stormDefense && ownerEnt != null
                 && ownerEnt.Pos.Dimension == entity.Pos.Dimension
                 && entity.Pos.XYZ.DistanceTo(ownerEnt.Pos.XYZ) <= 3.5d;
+            bool stormOwnerAvailable = stormDefense && ownerEnt != null
+                && ownerEnt.Pos.Dimension == entity.Pos.Dimension;
+            // Antes de llegar al dueño no se abre un combate independiente: StormSafety
+            // conserva el control para reunirse con él. Una vez dentro, los ataques y toda
+            // ruta A* quedan limitados al entorno compartido del propietario.
+            Vec3d stormCombatAnchor = !stormDefense ? null
+                : stormOwnerAvailable ? ownerEnt.Pos.XYZ : entity.Pos.XYZ;
+            double stormCombatAnchorRadius = !stormDefense ? 0d
+                : stormOwnerJoined ? 5.0d : 3.5d;
+            Vec3d combatLocalAnchor = stormDefense ? stormCombatAnchor
+                : escort && ownerEnt != null && ownerEnt.Pos.Dimension == entity.Pos.Dimension
+                    && entity.Pos.XYZ.DistanceTo(ownerEnt.Pos.XYZ) <= 30d
+                        ? ownerEnt.Pos.XYZ
+                : recollectionDefense ? combatSessionDefenseAnchor : null;
+            double combatLocalAnchorRadius = stormDefense ? stormCombatAnchorRadius
+                : escort && combatLocalAnchor != null ? 14d
+                : recollectionDefense && combatLocalAnchor != null ? 6d : 0d;
+            // La posición del dueño puede cambiar mientras se ejecuta una ruta A* ya
+            // preparada. Revalidar cada waypoint restante contra el ancla actual para
+            // que el NPC no salga de su perímetro defensivo por seguir una ruta antigua.
+            if (stormDefense && stormOwnerJoined && navigating && path != null
+                && ownerEnt != null && pathIdx >= 0 && pathIdx < path.Count)
+            {
+                bool routeLeavesOwnerBubble = false;
+                for (int i = pathIdx; i < path.Count; i++)
+                {
+                    if (path[i].Target != null
+                        && path[i].Target.DistanceTo(ownerEnt.Pos.XYZ) > 5.05d)
+                    {
+                        routeLeavesOwnerBubble = true;
+                        break;
+                    }
+                }
+                if (routeLeavesOwnerBubble)
+                {
+                    CancelBowDraw();
+                    StopNav();
+                    bowFiringStand = null;
+                    bowFiringTargetEntityId = 0L;
+                    LogCd("storm-combat-route-owner-moved", 4f,
+                        "el dueño se movió; invalido el tramo A* que saldría de la burbuja defensiva y recalculo desde su posición actual");
+                }
+            }
+            if (stormDefense && bowFiringStand != null
+                && (!stormOwnerJoined || bowFiringStand.DistanceTo(ownerEnt.Pos.XYZ) > 5.25d))
+            {
+                CancelBowDraw();
+                bowFiringStand = null;
+                bowFiringTargetEntityId = 0L;
+                if (navigating) StopNav();
+            }
             Entity foe = null;
             Vec3d approachStand = null;
             List<PathStep> approachPath = null;
 
             if (damageResponse || damageResponseCombatActive)
             {
-                // Daño confirmado: defender el área inmediata del compañero, incluso
-                // cuando está en Seguir o fuera de la zona normal del puesto.
-                foe = FindNearestCombatTarget(entity.Pos.XYZ, (float)CombatDamageResponseRadius,
-                    (float)CombatDamageResponseRadius, (float)CombatDamageResponseRadius, null,
-                    out approachStand, out approachPath);
+                if (stormDefense)
+                {
+                    // Durante el regreso no perseguir ni sostener un duelo lejos del dueño.
+                    // La respuesta de daño se convierte en defensa conjunta al llegar;
+                    // después detecta a 14 bloques para aprovechar el arco, pero toda
+                    // aproximación/posición de tiro sigue anclada al radio de 5 bloques.
+                    if (stormOwnerJoined)
+                        foe = FindNearestCombatTarget(ownerEnt.Pos.XYZ, 14f, 6f, 0f, null,
+                            out approachStand, out approachPath, combatLocalAnchor, combatLocalAnchorRadius);
+                }
+                else
+                {
+                    foe = FindNearestCombatTarget(entity.Pos.XYZ,
+                        (float)CombatDamageResponseRadius, (float)CombatDamageResponseRadius,
+                        (float)CombatDamageResponseRadius, null,
+                        out approachStand, out approachPath, combatLocalAnchor, combatLocalAnchorRadius);
+                }
             }
             else if (sleeping && !escort && !stormDefense)
             {
@@ -3600,25 +3766,17 @@ namespace CompanionsMod
             else if (stormDefense)
             {
                 // Durante la tormenta primero debe reunirse físicamente con el dueño.
-                // No seleccionamos enemigos alrededor del dueño mientras el acompañante
-                // sigue lejos: perseguir uno de ellos desviaba su regreso al refugio.
-                // Al llegar, la burbuja local pasa a cubrir el entorno inmediato de ambos.
+                // No seleccionamos enemigos por iniciativa mientras el acompañante
+                // sigue lejos: perseguirlos desviaría su regreso. Un atacante que ya
+                // hizo daño sí puede interrumpir mediante la rama damageResponse.
+                // Al llegar, la burbuja local cubre el entorno inmediato de ambos.
                 if (stormOwnerJoined)
                 {
-                    // Una vez junto al dueño, cubre solo un perímetro corto alrededor
-                    // de ambos; no persigue enemigos que lo saquen del refugio.
-                    foe = FindNearestCombatTarget(ownerEnt.Pos.XYZ, 5f, 5f, 5f, null,
-                        out approachStand, out approachPath);
-                }
-                if (foe == null)
-                {
-                    // Mientras todavía regresa, solo un enemigo de contacto inmediato
-                    // puede interrumpir el trayecto. No se distrae con hostiles a 6–8 bloques.
-                    float returnThreatRadius = stormOwnerJoined ? 5f : 2.5f;
-                    float returnThreatVertical = stormOwnerJoined ? 5f : 3f;
-                    foe = FindNearestCombatTarget(entity.Pos.XYZ, returnThreatRadius,
-                        returnThreatVertical, returnThreatRadius, null,
-                        out approachStand, out approachPath);
+                    // Detecta hostiles a distancia suficiente para usar el arco; el motor
+                    // compartido limita la aproximación y los puntos de tiro a 5 bloques
+                    // del dueño, por lo que no abandona la posición defensiva.
+                    foe = FindNearestCombatTarget(ownerEnt.Pos.XYZ, 14f, 6f, 0f, null,
+                        out approachStand, out approachPath, combatLocalAnchor, combatLocalAnchorRadius);
                 }
             }
             else if (escort)
@@ -3627,13 +3785,15 @@ namespace CompanionsMod
                 // pero nunca pierde su defensa local si el dueño se aleja más de 30 bloques.
                 if (ownerEnt != null && ownerEnt.Pos.Dimension == entity.Pos.Dimension
                     && entity.Pos.XYZ.DistanceTo(ownerEnt.Pos.XYZ) <= 30d)
-                    foe = FindNearestCombatTarget(ownerEnt.Pos.XYZ, 14f, 6f, 0, null, out approachStand, out approachPath);
+                    foe = FindNearestCombatTarget(ownerEnt.Pos.XYZ, 14f, 6f, 0, null,
+                        out approachStand, out approachPath, combatLocalAnchor, combatLocalAnchorRadius);
 
                 // Siempre comprobar amenazas alrededor del propio Escolta. Esta búsqueda
                 // también permite apoyar al compañero atacado si el reparto de objetivos
                 // confirma que el enemigo le ha causado daño real.
                 if (foe == null)
-                    foe = FindNearestCombatTarget(entity.Pos.XYZ, 9f, 6f, 0, null, out approachStand, out approachPath);
+                    foe = FindNearestCombatTarget(entity.Pos.XYZ, 9f, 6f, 0, null,
+                        out approachStand, out approachPath, combatLocalAnchor, combatLocalAnchorRadius);
             }
             else if (IsGuardSkinExcursionActive())
             {
@@ -3646,7 +3806,7 @@ namespace CompanionsMod
                 // Burbuja defensiva pequeña alrededor del compañero; no usa el radio
                 // ni el centro de patrulla propios del Guardia.
                 foe = FindNearestCombatTarget(entity.Pos.XYZ, 6f, 5f, 6f, null,
-                    out approachStand, out approachPath);
+                    out approachStand, out approachPath, combatLocalAnchor, combatLocalAnchorRadius);
             }
             else
             {
@@ -3656,138 +3816,105 @@ namespace CompanionsMod
                 foe = FindNearestCombatTarget(entity.Pos.XYZ, guardRadius, guardRadius, guardRadius, patrolCenter, out approachStand, out approachPath);
             }
 
-            // En Guardia, Combat solo es una amenaza activa cuando el selector devuelve
-            // un objetivo atacable: disparo limpio o ruta A* confirmada hasta un stand.
-            // La mera presencia de un hostil (incluido uno fuera del alcance táctico o
-            // con A* negativo) no debe reclamar el coordinador ni activar fighting/escudo.
-            guardCombatThreatPresent = !stormDefense && IsGuardWorkProfile() && foe != null;
-            // Escolta conserva su percepción amplia para proteger al dueño, pero la rutina
-            // de Guardia no confunde hostiles visibles con objetivos realmente accesibles.
+            guardCombatThreatPresent = !stormDefense && IsGuardWorkProfile()
+                && (foe != null || HasGuardHostilePresenceInZone());
+            // La percepción de Escolta se actualiza también cuando el selector no encuentra
+            // una ruta A*: un hostil vivo e inaccesible sigue bloqueando el desollado.
             if (escort) UpdateEscortThreatCache(ownerEnt);
 
-            if (foe != null) ResetCombatZoneNoPathGrace();
+            if (!HasUsableCombatKit())
+            {
+                Entity unarmedThreat = foe;
+                if (unarmedThreat == null && (damageResponse || damageResponseCombatActive))
+                    unarmedThreat = FindNearestRecentDamageThreatForDefense() ?? FindNearestHostileForDamageDefense();
+                // La presencia bruta bloquea tareas sensibles, pero no es motivo para
+                // inmovilizar a un compañero desarmado. Solo una amenaza realmente
+                // seleccionada/atacable o un atacante reciente de daño confirmado
+                // puede ceder el movimiento a la retirada.
+                bool threatStillPresent = unarmedThreat != null;
+                if (threatStillPresent)
+                {
+                    CancelBowDraw();
+                    if (stormDefense)
+                    {
+                        // Sin arma utilizable no existe ataque seguro que ejecutar. No
+                        // abandonar al dueño ni activar Flee durante la tormenta.
+                        if (fighting)
+                        {
+                            fighting = false;
+                            bowFiringStand = null;
+                            bowFiringTargetEntityId = 0;
+                            SetHeld(null);
+                            StopNav();
+                            TraceCombatTargetLost("sin arma utilizable durante la tormenta; permanezco junto al dueño");
+                        }
+                        if (coordinatedTaskOwner == AutonomyIntent.Combat)
+                            TaskCoordinatorComplete(AutonomyIntent.Combat, "sin arma utilizable; se mantiene protección junto al dueño");
+                    }
+                    else
+                    {
+                        if (fighting)
+                        {
+                            fighting = false;
+                            CancelBowDraw();
+                            bowFiringStand = null;
+                            bowFiringTargetEntityId = 0;
+                            SetHeld(null);
+                            MaintainOffhandItem();
+                            StopNav();
+                            TraceCombatTargetLost("sin arma utilizable; cedo el combate para buscar una retirada segura");
+                        }
+                        else
+                        {
+                            bowFiringStand = null;
+                            bowFiringTargetEntityId = 0;
+                            SetHeld(null);
+                            StopNav();
+                        }
+                        if (comp?.IsHired == true && coordinatedTaskOwner == AutonomyIntent.Combat)
+                            TaskCoordinatorComplete(AutonomyIntent.Combat, "no queda equipo utilizable; cedo el turno a supervivencia");
+                    }
+                    // La falta de arma permite huida fuera de la tormenta, pero nunca
+                    // reactiva Flee dentro del protocolo de defensa junto al dueño.
+                    bool wasDamageResponse = !stormDefense
+                        && (damageResponse || damageResponseCombatActive || damageResponseFleeActive);
+                    damageResponseCombatActive = false;
+                    if (wasDamageResponse) damageResponseFleeActive = true;
+                    Say("msg-no-weapon", 600);
+                    LogCd("combat-unarmed-yield", 8f,
+                        "cedo el turno de combate: no tengo arma utilizable; la supervivencia puede buscar retirada y no mantendré persecución ni golpes con los puños");
+                    return false;
+                }
+            }
+
             if (foe == null)
             {
-                Entity unresolvedDamageThreat = (damageResponse || damageResponseCombatActive)
-                    ? FindNearestRecentDamageThreatForDefense() : null;
-                if (unresolvedDamageThreat == null && (damageResponse || damageResponseCombatActive))
-                    unresolvedDamageThreat = FindNearestHostileForDamageDefense();
-                long noRouteThreatEntityId = unresolvedDamageThreat?.EntityId
-                    ?? combatDiagnosticTargetEntityId;
-
-                // Para Guardia ya no basta con que un hostil sea visible: los objetivos
-                // no accesibles se omiten y dejan trabajar al coordinador. Se mantienen
-                // solo las excepciones reales: daño reciente, validación de ruta ya en curso
-                // y la percepción defensiva heredada de Escolta.
-                bool hasUnreachableThreatPresence = (escort && cachedEscortHostilePresence)
-                    || unresolvedDamageThreat != null
-                    || (fighting && combatTargetValidationPending);
-                if (!hasUnreachableThreatPresence) ResetCombatZoneNoPathGrace();
-
-                if (unresolvedDamageThreat != null)
+                if (fighting && combatTargetValidationPending && navigating)
                 {
-                    CancelBowDraw();
-                    bool continueGuardRetreat = comp?.Role == CompanionRole.Guardian
-                        && guardThreatRetreating;
-                    if (continueGuardRetreat && PreserveActiveGuardThreatRetreatRoute(
-                        "revalidación de represalia por daño"))
-                    {
-                        damageResponseCombatActive = true;
-                        damageResponseFleeActive = false;
-                        BeginDamageResponseLearning(unresolvedDamageThreat);
-                        combatSleepHoldTimer = Math.Max(combatSleepHoldTimer, CombatSleepGraceSeconds);
-                        return true;
-                    }
-
-                    if (!continueGuardRetreat
-                        && TryPreserveActiveCombatNavigationDuringValidation(
-                            "conservo la ruta A* del mismo atacante durante la revalidación",
-                            unresolvedDamageThreat.EntityId))
-                    {
-                        damageResponseCombatActive = true;
-                        damageResponseFleeActive = false;
-                        BeginDamageResponseLearning(unresolvedDamageThreat);
-                        combatSleepHoldTimer = Math.Max(combatSleepHoldTimer, CombatSleepGraceSeconds);
-                        return true;
-                    }
-
-                    if (HoldCombatForUnreachableThreat(
-                        "daño hostil confirmado; revalidación temporal aunque todavía no haya ruta",
-                        "combat-damage-no-route", wakeOnClaim: true,
-                        stopNavigation: !continueGuardRetreat, clearHeld: true, preserveWorkState: true,
-                        threatEntityId: unresolvedDamageThreat.EntityId))
-                    {
-                        damageResponseCombatActive = true;
-                        damageResponseFleeActive = false;
-                        BeginDamageResponseLearning(unresolvedDamageThreat);
-                        combatSleepHoldTimer = Math.Max(combatSleepHoldTimer, CombatSleepGraceSeconds);
-                        if (continueGuardRetreat && !navigating) RunAwayFrom(unresolvedDamageThreat);
-                        return true;
-                    }
-                }
-
-                if (guardThreatRetreating && PreserveActiveGuardThreatRetreatRoute(
-                    "la retirada sigue activa aunque el enemigo no aparezca en el escaneo local"))
-                    return true;
-
-                if (fighting && combatTargetValidationPending)
-                {
+                    // Solo se conserva Combat durante el cooldown A* si ya hay una ruta
+                    // positiva ejecutándose. Sin navegador activo no se retiene la tarea:
+                    // se libera ahora y el selector revalidará al vencer su presupuesto.
                     combatSleepHoldTimer = Math.Max(combatSleepHoldTimer, CombatSleepGraceSeconds);
                     CancelBowDraw();
-                    if (TryPreserveActiveCombatNavigationDuringValidation(
-                        "el selector A* está repartiendo la validación entre ticks",
-                        combatDiagnosticTargetEntityId)) return true;
-                    if (HoldCombatForUnreachableThreat(
-                        "la validación A* sigue incompleta; reintento limitado antes de ceder Combat",
-                        "combat-target-validation-pending", clearHeld: false,
-                        threatEntityId: noRouteThreatEntityId)) return true;
+                    return true;
                 }
-                if (escort && cachedEscortHostilePresence)
+                long supervisorNow = sapi?.World?.ElapsedMilliseconds ?? 0L;
+                if (combatSupervisorTargetId != 0L
+                    && combatSupervisorLastTargetSeenMs >= 0L
+                    && (supervisorNow < combatSupervisorLastTargetSeenMs
+                        || supervisorNow - combatSupervisorLastTargetSeenMs > 45000L))
+                    ResetCombatSupervisorState();
+                if (guardCombatThreatPresent || (escort && cachedEscortHostilePresence))
                 {
-                    // Igual que el Guardia, el Escolta dormido no despierta ni ejecuta A*
-                    // por un enemigo inaccesible. La percepción sigue bloqueando el desollado.
-                    if (sleeping)
-                    {
-                        LogCd("escort-combat-sleep-no-path", 20f,
-                            "sigo dormido: hay hostiles vivos en la zona de Escolta, pero ninguno es atacable desde aquí; no desollaré");
-                        return false;
-                    }
-                    if (TryPreserveActiveCombatNavigationDuringValidation(
-                        "la Escolta conserva la ruta A* ya validada mientras revalida la zona"))
-                        return true;
-                    if (HoldCombatForUnreachableThreat(
-                        "quedan hostiles vivos en las zonas de Escolta; revalidación temporal antes de desollar",
-                        "escort-combat-no-route", threatEntityId: noRouteThreatEntityId)) return true;
+                    // La presencia de un enemigo sin objetivo/ruta confirmados sigue
+                    // protegiendo tareas sensibles como desollar, pero no reclama Combat,
+                    // no cambia fighting y nunca detiene una ruta de patrulla/seguimiento.
+                    LogCd("combat-hostile-presence-no-route", 8f,
+                        "hay hostiles vivos en la zona, pero ninguno tiene un ataque/ruta confirmados; "
+                        + "libero Combat y conservo solo las restricciones de seguridad del perfil");
                 }
-
-                if (guardCombatThreatPresent)
-                {
-                    ResetGuardCombatNoTargetGrace();
-                    // Dormido conserva la regla histórica: presencia sin acceso no lo despierta.
-                    if (sleeping)
-                    {
-                        LogCd("guard-combat-sleep-no-path", 20f,
-                            "sigo durmiendo: hay hostiles en la zona, pero ninguno es atacable desde aquí; "
-                            + "no ejecutaré A* ni despertaré para perseguirlos a ciegas");
-                        return false;
-                    }
-                    if (TryPreserveActiveCombatNavigationDuringValidation(
-                        "el Guardia conserva la ruta A* ya validada mientras revalida su zona"))
-                        return true;
-                    if (HoldCombatForUnreachableThreat(
-                        "hostiles presentes dentro del puesto, pero todavía sin ruta A* confirmada",
-                        "guard-combat-no-route", threatEntityId: noRouteThreatEntityId)) return true;
-                    // Si la ventana acabó o sigue activo el enfriamiento, continuar al
-                    // bloque heredado de limpieza para liberar Combat en vez de salir aquí
-                    // con fighting=true y el seguidor detenido.
-                }
-
-                // La transición entre objetivos no compite con la gracia/cooldown de
-                // ausencia de ruta. El helper heredado solo cancela la ruta anterior una vez.
-                if (combatZoneRetryAtMs <= (sapi?.World?.ElapsedMilliseconds ?? 0L)
-                    && HoldGuardCombatTargetTransition()) return true;
-
-                TraceCombatTargetLost("el escaneo actual no devolvió ningún hostil alcanzable");
+                TraceCombatTargetLost("el escaneo actual no devolvió ningún hostil alcanzable; libero el foco y permito reanudar la tarea anterior");
+                combatTargetValidationPending = false;
                 bool completedDamageResponse = damageResponseCombatActive;
                 damageResponseCombatActive = false;
                 if (completedDamageResponse && !fighting)
@@ -3812,7 +3939,6 @@ namespace CompanionsMod
                 bowFiringStand = null;
                 bowFiringTargetEntityId = 0;
                 bowPositionScanCd = 0f;
-                bowMeleeFallbackTargetEntityId = 0;
                 CancelBowDraw();
                 if (fighting)
                 {
@@ -3843,8 +3969,14 @@ namespace CompanionsMod
                 return false;
             }
 
-            ResetGuardCombatNoTargetGrace();
+            combatNavigationLocalContextKnown = combatLocalAnchor != null
+                && combatLocalAnchorRadius > 0d;
+            combatNavigationLocalCenter = combatNavigationLocalContextKnown
+                ? combatLocalAnchor.Clone() : null;
+            combatNavigationLocalRadius = combatNavigationLocalContextKnown
+                ? combatLocalAnchorRadius : 0d;
             TraceCombatTargetAcquired(foe, approachStand);
+            RememberCombatSupervisorTarget(foe);
             combatSleepHoldTimer = CombatSleepGraceSeconds;
 
             // La defensa cercana no debe apropiarse de Combat cuando el enemigo supera
@@ -3870,18 +4002,11 @@ namespace CompanionsMod
                         if (dx * dx + dy * dy + dz * dz <= defenseRadius * defenseRadius) closeHostileCount++;
                     }
                 }
-                // Un arco sin arma cuerpo a cuerpo no es defensa suficiente a corta
-                // distancia: si el enemigo ya está a rango de melee, activa la huida
-                // en vez de exponerse peleando con los puños.
-                bool hasCloseDefenseWeapon = FindWeaponSlot()?.Itemstack != null;
-                double bowDistance = BowShotDistance(entity.Pos.XYZ, foe);
-                // En una tormenta no se considera el arco como defensa: la prioridad
-                // es permanecer junto al dueño y responder cuerpo a cuerpo a amenazas
-                // cercanas. Si solo lleva arco, conserva la retirada de seguridad.
-                if (!stormDefense && !hasCloseDefenseWeapon
-                    && bowDistance > 7.5d)
-                    hasCloseDefenseWeapon = FindBowSlot()?.Itemstack != null && FindArrowSlot()?.Itemstack != null;
-                int maximumCloseHostiles = stormDefense ? 2 : 1;
+                // El arco con munición también es equipo utilizable. El selector común
+                // decidirá si existe distancia real para disparar o si debe aproximarse
+                // con melee; esta comprobación no fuerza una huida solo por llevar arco.
+                bool hasCloseDefenseWeapon = FindWeaponSlot()?.Itemstack != null
+                    || (FindBowSlot()?.Itemstack != null && FindArrowSlot()?.Itemstack != null);
                 EntityBehaviorHealth closeHealth = entity.GetBehavior<EntityBehaviorHealth>();
                 float closeHealthFraction = closeHealth != null && closeHealth.MaxHealth > 0
                     ? closeHealth.Health / closeHealth.MaxHealth : 1f;
@@ -3890,28 +4015,15 @@ namespace CompanionsMod
                 long nowMs = sapi.World.ElapsedMilliseconds;
                 bool recollectionRetreatUnavailable = recollectionDefense
                     && recollectionDefenseRetreatUnavailableUntilMs > nowMs;
-                string recollectionGroupReason = null;
-                bool recollectionGroupRetreat = recollectionDefense
-                    && ShouldRetreatFromHostileGroup(foe, closeHostileCount, out recollectionGroupReason);
-                bool tooManyStormHostiles = stormDefense && closeHostileCount > maximumCloseHostiles;
-                if ((!hasCloseDefenseWeapon || tooManyStormHostiles || recollectionGroupRetreat || lowHealthRetreat)
+                if (!stormDefense && (!hasCloseDefenseWeapon || lowHealthRetreat)
                     && !recollectionRetreatUnavailable)
                 {
                     string fleeReason = lowHealthRetreat
                         ? "mi salud bajó al " + (closeHealthFraction * 100f).ToString("0") + "% con un hostil cerca"
-                        : !hasCloseDefenseWeapon
-                            ? "no tengo arma para defenderme"
-                            : recollectionGroupRetreat
-                                ? recollectionGroupReason
-                                : "hay " + closeHostileCount + " hostiles cerca";
-                    if (stormDefense) YieldStormDefenseToFlee(foe, fleeReason);
-                    else YieldRecollectionCombatToFlee(fleeReason);
+                        : "no tengo arma utilizable para defenderme";
+                    YieldRecollectionCombatToFlee(fleeReason);
                     return false;
                 }
-                if (recollectionRetreatUnavailable && recollectionGroupRetreat)
-                    LogCd("recollection-no-retreat-fallback", 3f,
-                        "no encontré una salida local navegable; mantengo la defensa para no quedarme inmóvil recibiendo golpes");
-
                 if (guardThreatEvaluationTargetEntityId != foe.EntityId
                     || guardThreatEvaluationCooldown <= 0f)
                 {
@@ -3924,12 +4036,10 @@ namespace CompanionsMod
                     && closeHostileCount <= MaxHostilesWithCombatSupport
                     && closeHealthFraction > HealthRetreatStart
                     && HasNearbyCombatSupportPartner(14f);
-                if (cachedGuardThreatOutmatches && !hasReadyCloseSupport && !recollectionRetreatUnavailable)
+                if (!stormDefense && !recollectionDefense && cachedGuardThreatOutmatches
+                    && !hasReadyCloseSupport && !recollectionRetreatUnavailable)
                 {
-                    if (stormDefense)
-                        YieldStormDefenseToFlee(foe, "la amenaza supera mi equipo: "
-                            + (cachedGuardThreatReason ?? "amenaza superior"));
-                    else YieldRecollectionCombatToFlee("la amenaza supera mi equipo: "
+                    YieldRecollectionCombatToFlee("la amenaza supera mi equipo: "
                         + (cachedGuardThreatReason ?? "amenaza superior"));
                     return false;
                 }
@@ -3957,10 +4067,16 @@ namespace CompanionsMod
             // hacia el enemigo. El coordinador aplica la prioridad defensiva del Guardia.
             if (comp?.IsHired == true)
             {
-                if (!TaskCoordinatorTryClaim(AutonomyIntent.Combat, damageResponse
-                    ? "daño hostil confirmado; interrumpir el trabajo y defenderse"
-                    : "hostil alcanzable; iniciar defensa")) return false;
-                RecordAutonomyIntent(AutonomyIntent.Combat);
+                // Durante una tormenta, StormSafety ya posee la sesión. TryFight sigue
+                // ejecutando exactamente el mismo selector/arco/melee/A*, pero Combat es
+                // una subacción y no debe reclamar el coordinador ni desplazar al padre.
+                if (!stormDefense)
+                {
+                    if (!TaskCoordinatorTryClaim(AutonomyIntent.Combat, damageResponse
+                        ? "daño hostil confirmado; interrumpir el trabajo y defenderse"
+                        : "hostil alcanzable; iniciar defensa")) return false;
+                    RecordAutonomyIntent(AutonomyIntent.Combat);
+                }
             }
             if (damageResponse || damageResponseCombatActive)
             {
@@ -3970,10 +4086,7 @@ namespace CompanionsMod
             }
             CancelSleepForCombat();
 
-            // El Guardia conserva la retirada táctica ante una amenaza superior.
-            // El Escolta nunca abandona al dueño ni huye por esta evaluación: escanea
-            // todos los hostiles de sus dos zonas protectoras y solo pide apoyo si
-            // alguno supera su equipo o si hay más de dos oponentes.
+            // Estilo de combate por distancia; las retiradas de seguridad permanecen separadas.
             string retreatReason = null;
             bool enemyOutmatchesEquipment;
             int escortHostileCount = 0;
@@ -4064,8 +4177,29 @@ namespace CompanionsMod
 
             if (!escort && !closeDefense && enemyOutmatchesEquipment)
             {
-                BeginGuardThreatRetreat(foe, retreatReason);
-                return true;
+                long retreatNowMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
+                if (guardThreatRetreatUnavailableEntityId == foe.EntityId
+                    && retreatNowMs < guardThreatRetreatUnavailableUntilMs)
+                {
+                    // La salida A* de esta misma amenaza ya falló hace poco. Mantener
+                    // otra retirada idéntica solo volvería a dejar al Guardia inmóvil;
+                    // defenderse temporalmente permite que el selector/A* encuentre
+                    // otro ángulo de ataque o libere Combat si tampoco existe acceso.
+                    enemyOutmatchesEquipment = false;
+                    retreatReason = null;
+                    LogCd("guard-retreat-path-unavailable-" + foe.EntityId, 8f,
+                        "la retirada no tenía una ruta ejecutable; mantengo defensa temporal y volveré a evaluar la retirada después del margen de recuperación");
+                }
+                else
+                {
+                    if (guardThreatRetreatUnavailableEntityId == foe.EntityId)
+                    {
+                        guardThreatRetreatUnavailableEntityId = 0L;
+                        guardThreatRetreatUnavailableUntilMs = 0L;
+                    }
+                    BeginGuardThreatRetreat(foe, retreatReason);
+                    return true;
+                }
             }
 
             if (escort)
@@ -4097,47 +4231,7 @@ namespace CompanionsMod
             guardThreatRetreating = false;
             guardThreatEntityId = 0;
 
-            if (!fighting)
-            {
-                // Una nueva sesión de combate, incluso contra el mismo EntityId,
-                // debe elegir su estilo sin heredar la táctica de la sesión anterior.
-                ResetCombatStyleCommitment();
-                if (!closeDefense && !guardExploreActive)
-                {
-                    CompleteGuardInterest(false);
-                    guardWaypoint = null;
-                }
-                fighting = true;
-                if (job == Job.Skin && skinTarget != null)
-                {
-                    // El coordinador ya suspendió CorpseSalvage al conceder Combate.
-                    // Detenemos la ruta y soltamos el cuchillo, pero conservamos el
-                    // cadáver, el tiempo acumulado y la duración para retomarlos cuando
-                    // no queden hostiles. ResetJob() aquí borraría el objetivo suspendido.
-                    SetHeld(null);
-                    StopNav();
-                    LogCd("combat-suspend-skin", 5f,
-                        "pauso el desollado por una amenaza; conservaré el cadáver y el progreso para retomarlos al despejar el combate");
-                }
-                else if (stormDefense || damageResponseCombatActive)
-                {
-                    // Tormenta y respuesta a daño suspenden el movimiento, no el trabajo.
-                    // No borrar árbol, cosecha, cadáver ni cachés: el coordinador reanudará
-                    // el módulo exacto cuando la amenaza desaparezca.
-                    if (stormDefense && depPhase != DepPhase.Approach) AbortDeposit();
-                    SetHeld(null);
-                    StopNav();
-                    if (damageResponseCombatActive)
-                        Log("suspendo temporalmente el módulo de trabajo por daño hostil; conservaré su objetivo y progreso");
-                }
-                else
-                {
-                    ResetJob();
-                }
-                if (sleeping) WakeUp();
-                MaintainOffhandItem(); // equipar el escudo contextual al comenzar la defensa
-                Log("hostil detectado; combato");
-            }
+            EnsureCombatSessionStarted(closeDefense, stormDefense);
 
             double dist = entity.Pos.XYZ.DistanceTo(foe.Pos.XYZ);
             double bowShotDistance = BowShotDistance(entity.Pos.XYZ, foe);
@@ -4151,122 +4245,56 @@ namespace CompanionsMod
             // innecesariamente al acompañante y anulaba el combate reservado. La transición
             // terrestre ocurre cerca del contacto real; el margen aéreo sigue usando la
             // distancia corporal y sus límites verticales propios.
-            float meleeSwitchDistance = flyingTarget ? 1.8f : 2.8f;
-            CombatEnvironmentContext combatEnvironment = GetCombatEnvironmentContext(entity.Pos.XYZ);
-            float preferredBowStandOff = combatEnvironment.Kind == CombatEnvironmentKind.Exterior
-                ? 6.5f : combatEnvironment.ManeuverSpace >= 0.42f ? 5.5f : 3.8f;
-            // El alcance de tiro no tiene corte artificial: lo determina la solución
-            // balística del proyectil con su propia gravedad y arrastre vanilla.
-            bool forceMeleeForTarget = bowMeleeFallbackTargetEntityId == foe.EntityId;
-            if (flyingTarget && !flyingTargetMeleeReachable) forceMeleeForTarget = false;
-            if (bowMeleeFallbackTargetEntityId != 0 && bowMeleeFallbackTargetEntityId != foe.EntityId)
-            {
-                // Un objetivo nuevo recibe una decisión táctica independiente.
-                bowMeleeFallbackTargetEntityId = 0;
-            }
-            if (bowMeleeFallbackTargetEntityId == foe.EntityId
-                && HasClearShotFrom(entity.Pos.XYZ, foe))
-            {
-                // Si el enemigo sale del obstáculo y vuelve a existir una línea limpia,
-                // el guardia puede reconsiderar el arco de forma natural.
-                forceMeleeForTarget = false;
-                bowMeleeFallbackTargetEntityId = 0;
-            }
-
-            // La protección temporal es exclusivamente cuerpo a cuerpo: no equipa,
-            // tensa ni busca posiciones de arco. Fuera de tormentas se mantiene el
-            // comportamiento táctico normal de Guardia/Escolta.
-            ItemSlot bowSlot = stormDefense ? null : FindBowSlot();
-            ItemSlot arrowSlot = stormDefense ? null : FindArrowSlot();
-            if (!stormDefense && bowSlot == null)
+            float meleeSwitchDistance = flyingTarget
+                ? (flyingTargetMeleeReachable ? 2.4f : 1.8f) : 2.8f;
+            // El estilo no cambia por fallos de estrategia: arco lejos, melee cerca.
+            ItemSlot bowSlot = FindBowSlot();
+            ItemSlot arrowSlot = FindArrowSlot();
+            if (bowSlot == null)
             {
                 CancelBowDraw();
                 if (!entity.Attributes.GetBool("companion:archery-bow-broken", false))
                     SayArcheryOncePerGameDay("no-bow", "msg-no-bow");
             }
-            if (!stormDefense && arrowSlot == null) SayArcheryOncePerGameDay("no-arrows", "msg-no-arrows");
+            if (arrowSlot == null) SayArcheryOncePerGameDay("no-arrows", "msg-no-arrows");
 
             bool rangedEquipmentReady = bowSlot?.Itemstack != null && arrowSlot?.Itemstack != null;
-            InvalidateDecisionLearningRangedKitContext(rangedEquipmentReady);
-            if (!stormDefense && flyingTarget && !flyingTargetMeleeReachable
+            if (flyingTarget && !flyingTargetMeleeReachable
                 && !flyingTargetMeleeApproachable && !rangedEquipmentReady)
             {
                 CancelBowDraw();
                 SetHeld(null);
                 StopNav();
-                CacheTemporarilyUnengageableCombatTarget(foe, 7000L);
+                CacheTemporarilyUnengageableCombatTarget(foe, 7000L, combatSearchGuardCenter,
+                    localCenter: combatLocalAnchor, localRadius: combatLocalAnchorRadius);
                 LogCd("combat-flying-no-ranged-kit-" + foe.EntityId, 20f,
                     "no intento golpear a " + foe.Code + " en el aire: está fuera del alcance melee y no dispongo de arco y flechas");
                 return true;
             }
 
-            bool shouldUseBow = !stormDefense && rangedEquipmentReady && !forceMeleeForTarget
-                && ((flyingTarget && !flyingTargetMeleeReachable)
-                    || (!flyingTarget && bowShotDistance > meleeSwitchDistance));
-
-            // La red sigue evaluando ambos estilos y recibe sus predicciones como antes,
-            // pero su preferencia se entrega al compromiso por objetivo: no puede
-            // desmontar una ruta de arco ni cancelar el tensado por una oscilación de un tick.
-            bool neuralStyleDecisionAvailable = false;
-            bool neuralPrefersBow = shouldUseBow;
-            float neuralStyleConfidence = 0f;
-            float neuralStyleRiskAdvantage = 0f;
-            if (!stormDefense && rangedEquipmentReady && !forceMeleeForTarget && !flyingTarget
-                && bowShotDistance > 2.8d)
-            {
-                bool bowLos = HasClearShotFrom(entity.Pos.XYZ, foe);
-                bool meleeLos = HasMeleeLineOfSightFrom(entity.Pos.XYZ, foe);
-                float[] bowFeatures = BuildCombatLearningFeatures(foe,
-                    DecisionLearningAction.Bow, bowShotDistance, bowLos);
-                float[] meleeFeatures = BuildCombatLearningFeatures(foe,
-                    DecisionLearningAction.Melee, dist, meleeLos);
-                if (TryPredictDecisionRisk(bowFeatures, out float bowRisk, out float bowConfidence)
-                    && TryPredictDecisionRisk(meleeFeatures, out float meleeRisk, out float meleeConfidence)
-                    && Math.Min(bowConfidence, meleeConfidence) >= 0.18f)
-                {
-                    GetDecisionLearning()?.NotePrediction(bowFeatures, 0d);
-                    GetDecisionLearning()?.NotePrediction(meleeFeatures, 0d);
-                    neuralStyleConfidence = Math.Min(bowConfidence, meleeConfidence);
-                    if (bowRisk + 0.07f < meleeRisk)
-                    {
-                        neuralStyleDecisionAvailable = true;
-                        neuralPrefersBow = true;
-                        neuralStyleRiskAdvantage = meleeRisk - bowRisk;
-                    }
-                    else if (meleeRisk + 0.07f < bowRisk)
-                    {
-                        neuralStyleDecisionAvailable = true;
-                        neuralPrefersBow = false;
-                        neuralStyleRiskAdvantage = bowRisk - meleeRisk;
-                    }
-                }
-            }
-
-            shouldUseBow = ResolveCombatStyleCommitment(foe, shouldUseBow,
-                rangedEquipmentReady, forceMeleeForTarget, stormDefense, flyingTarget,
-                flyingTargetMeleeReachable, bowShotDistance, preferredBowStandOff,
-                neuralStyleDecisionAvailable, neuralPrefersBow, neuralStyleConfidence,
-                neuralStyleRiskAdvantage);
-
+            bool meleeWeaponAvailable = FindWeaponSlot()?.Itemstack != null;
+            double meleeBodyDistance = CombatMeleeBodyDistance(foe, dist);
+            bool shouldUseBow = ResolveCombatStyleCommitment(foe, rangedEquipmentReady,
+                meleeWeaponAvailable, flyingTarget, flyingTargetMeleeReachable,
+                meleeBodyDistance, meleeSwitchDistance);
             if (shouldUseBow)
             {
                 LogCd("combat-style-reserved-" + foe.EntityId, 8f,
-                    "estilo reservado: arco; entorno=" + combatEnvironment.Kind
-                    + "; distancia=" + bowShotDistance.ToString("0.0")
-                    + "; distanciaPreferida=" + preferredBowStandOff.ToString("0.0"));
+                    "estilo reservado: arco por distancia; separación corporal="
+                    + meleeBodyDistance.ToString("0.0")
+                    + "; distancia balística=" + bowShotDistance.ToString("0.0"));
                 SetCombatLearningPending(foe, DecisionLearningAction.Bow,
                     bowShotDistance, HasClearShotFrom(entity.Pos.XYZ, foe));
                 // Conservar el rango táctico del arco incluso entre distintos niveles.
-                // Si la línea está bloqueada, buscar una posición de tiro accesible antes
-                // de considerar el cambio a combate cuerpo a cuerpo.
+                // Si la línea está bloqueada, buscar una posición de tiro accesible.
+                // Si A* no encuentra una, ceder el foco: no perseguir con melee a distancia.
                 SetHeld(bowSlot.Itemstack);
 
                 // No disparar a ciegas contra paredes, techos, escaleras u otras entidades.
                 // Si no hay línea limpia, buscar un punto de tiro accesible alrededor del
                 // objetivo y navegar hasta él antes de volver a tensar.
                 double minCurrentShotRange = flyingTarget ? 1.5 : meleeSwitchDistance;
-                bool currentShotRangeValid = bowShotDistance > minCurrentShotRange
-                    && (bowShotDistance >= preferredBowStandOff || flyingTarget);
+                bool currentShotRangeValid = bowShotDistance > minCurrentShotRange;
                 bool currentShotPositionValid = currentShotRangeValid
                     && HasClearShotFrom(entity.Pos.XYZ, foe);
                 if (!currentShotPositionValid)
@@ -4310,7 +4338,7 @@ namespace CompanionsMod
                         {
                             // Terminar el ajuste del tirador hasta el margen exacto del arco;
                             // no declarar llegada mientras todavía falte ese pequeño tramo.
-                            GoTo(bowFiringStand, FightSpeed, 0.15f, 0.45, allowWaterTraversal: true, combatTargetEntityId: foe.EntityId);
+                            GoTo(bowFiringStand, FightSpeed, 0.15f, 0.45);
                             return true;
                         }
                     }
@@ -4319,14 +4347,22 @@ namespace CompanionsMod
                     if (bowPositionScanCd <= 0f)
                     {
                         bowPositionScanCd = 0.55f;
-                        List<PathStep> firingRoute;
-                        bowFiringStand = FindBowFiringPosition(foe, escort || stormDefense, meleeSwitchDistance,
-                            out firingRoute, flyingTarget);
+                        // El brazo de protección previo a reunirse con el dueño puede omitir
+                        // la búsqueda de tiro; inicializar la ruta evita leer una variable
+                        // out que no se asigna cuando se omite FindBowFiringPosition.
+                        List<PathStep> firingRoute = null;
+                        // Mientras todavía regresa al dueño, no abandona ese trayecto para
+                        // buscar ángulos de arco. Una vez dentro de la burbuja compartida,
+                        // cualquier punto de tiro y todos sus waypoints quedan tethered a 5 m.
+                        bowFiringStand = stormDefense && !stormOwnerJoined ? null
+                            : FindBowFiringPosition(foe, combatSearchGuardCenter, meleeSwitchDistance,
+                                out firingRoute, flyingTarget, combatLocalAnchor,
+                                combatLocalAnchorRadius);
                         if (bowFiringStand != null && entity.Pos.XYZ.DistanceTo(bowFiringStand) > 0.15)
                         {
                             // Incluso un ajuste corto puede ser necesario para despejar
                             // una esquina y alcanzar la línea de tiro exacta.
-                            GoToCombatApproach(bowFiringStand, firingRoute, 0.15f, foe.EntityId);
+                            GoToCombatApproach(bowFiringStand, firingRoute, 0.15f, combatSearchGuardCenter);
                             return true;
                         }
                     }
@@ -4341,7 +4377,8 @@ namespace CompanionsMod
                         SetHeld(bowSlot.Itemstack);
                         StopNav();
                         bowPositionScanCd = Math.Max(bowPositionScanCd, 0.75f);
-                        CacheTemporarilyUnengageableCombatTarget(foe, 6000L);
+                        CacheTemporarilyUnengageableCombatTarget(foe, 6000L, combatSearchGuardCenter,
+                            localCenter: combatLocalAnchor, localRadius: combatLocalAnchorRadius);
                         LogCd("combat-flying-no-shot-stand-" + foe.EntityId, 8f,
                             "no encontré una posición de tiro accesible contra " + foe.Code
                             + "; lo aparto temporalmente para atender otros objetivos y reintentar después");
@@ -4355,15 +4392,22 @@ namespace CompanionsMod
                         return true;
                     }
 
-                    // Para enemigos terrestres se conserva el fallback histórico.
+                    // La regla de distancia no tiene una tercera vía: si el objetivo está
+                    // en el rango del arco y no existe una posición de tiro validada, no
+                    // lo persigo con melee ni retrocedo para repetir una maniobra. Cedo
+                    // temporalmente el foco; el selector lo revalidará y otras amenazas,
+                    // el trabajo o Supervivencia podrán continuar con sus prioridades.
                     RecordCombatLearningOutcome(DecisionLearningOutcome.PathUnavailable, foe);
-                    bowMeleeFallbackTargetEntityId = foe.EntityId;
-                    ItemSlot fallbackWeapon = EnsureInHotbar(FindWeaponSlot());
-                    SetHeld(fallbackWeapon?.Itemstack);
-                    Vec3d meleeApproach = approachStand ?? foe.Pos.XYZ;
-                    if (approachStand != null) GoToCombatApproach(meleeApproach, approachPath, combatTargetEntityId: foe.EntityId);
-                    else GoTo(meleeApproach, FightSpeed, 1.8f, 1.5, allowWaterTraversal: true, combatTargetEntityId: foe.EntityId);
-                    LogCd("bow-melee-fallback", 8f, "sin línea de tiro ni posición de arco alcanzable; cambio a combate cuerpo a cuerpo");
+                    SetHeld(bowSlot?.Itemstack);
+                    bowFiringTargetEntityId = 0L;
+                    bowPositionScanCd = Math.Max(bowPositionScanCd, 0.75f);
+                    StopNav();
+                    CacheTemporarilyUnengageableCombatTarget(foe, 6000L, combatSearchGuardCenter,
+                        localCenter: combatLocalAnchor, localRadius: combatLocalAnchorRadius);
+                    if (IsCurrentCombatTarget(foe))
+                        TraceCombatTargetLost("sin posición de tiro A*; mantengo el arco a distancia y cedo temporalmente el foco sin fallback melee");
+                    LogCd("combat-bow-no-access-yield-" + foe.EntityId, 8f,
+                        "no hay posición de tiro accesible; no cambio a melee a larga distancia ni inicio otra maniobra de alejamiento");
                     return true;
                 }
 
@@ -4413,7 +4457,7 @@ namespace CompanionsMod
 
                     if (bowDrawElapsed >= BowDrawDuration)
                     {
-                        FireArrow(bowSlot, arrowSlot, foe, bowShotDistance);
+                        FireArrow(bowSlot, arrowSlot, foe, bowShotDistance, combatSearchGuardCenter);
                     }
                 }
                 return true;
@@ -4432,8 +4476,8 @@ namespace CompanionsMod
                 return true;
             }
             LogCd("combat-style-frontal-" + foe.EntityId, 8f,
-                "estilo frontal: melee; entorno=" + combatEnvironment.Kind
-                + "; distancia corporal=" + dist.ToString("0.0"));
+                "estilo frontal: melee por distancia corta; separación corporal="
+                + meleeBodyDistance.ToString("0.0"));
             SetCombatLearningPending(foe, DecisionLearningAction.Melee,
                 dist, HasMeleeLineOfSightFrom(entity.Pos.XYZ, foe));
             CancelBowDraw();
@@ -4442,7 +4486,18 @@ namespace CompanionsMod
             bowPositionScanCd = 0f;
             ItemSlot wslot = EnsureInHotbar(FindWeaponSlot());
             ItemStack weapon = wslot?.Itemstack;
-            if (weapon == null) Say("msg-no-weapon", 600);
+            if (weapon == null)
+            {
+                // Segunda barrera: no ejecutar jamás el daño base de puños si una ruta
+                // táctica o de emergencia acaba entrando en la rama melee sin arma.
+                CancelBowDraw();
+                SetHeld(null);
+                StopNav();
+                Say("msg-no-weapon", 600);
+                LogCd("combat-fist-attack-blocked", 8f,
+                    "ataque cuerpo a cuerpo cancelado: no hay un arma utilizable en el inventario del compañero");
+                return false;
+            }
             SetHeld(weapon);
 
             bool flightCanStrikeMelee = !flyingTarget || flyingTargetMeleeReachable;
@@ -4459,7 +4514,7 @@ namespace CompanionsMod
                     RecordCombatLearningOutcome(DecisionLearningOutcome.WorldBlocked, foe);
                     if (approachStand != null && HasMeleeLineOfSightFrom(approachStand, foe))
                     {
-                        GoToCombatApproach(approachStand, approachPath, 0.25f, foe.EntityId);
+                        GoToCombatApproach(approachStand, approachPath, 0.25f, combatSearchGuardCenter);
                         LogCd("combat-melee-reposition-los-" + foe.EntityId, 5f,
                             "el golpe a " + foe.Code + " está bloqueado; avanzo al punto validado con línea despejada "
                             + approachStand);
@@ -4529,9 +4584,24 @@ namespace CompanionsMod
             }
             else
             {
-                Vec3d target = approachStand ?? foe.Pos.XYZ;
-                if (approachStand != null) GoToCombatApproach(target, approachPath, combatTargetEntityId: foe.EntityId);
-                else GoTo(target, FightSpeed, 1.8f, 1.5, allowWaterTraversal: true, combatTargetEntityId: foe.EntityId);
+                Vec3d target = approachStand;
+                List<PathStep> targetRoute = approachPath;
+                if (target == null
+                    && !TryFindValidatedCombatMeleeApproach(foe, combatSearchGuardCenter,
+                        out target, out targetRoute, out bool meleeSearchIncomplete,
+                        out long meleeRetryMs,
+                        combatLocalAnchor, combatLocalAnchorRadius))
+                {
+                    StopNav();
+                    CancelBowDraw();
+                    TraceCombatTargetLost("no hay punto de ataque melee con ruta A* y línea de golpe confirmadas; libero Combat durante el backoff");
+                    LogCd("combat-melee-no-access-" + foe.EntityId, 8f,
+                        "no persigo la posición del enemigo sin una aproximación A* confirmada; "
+                        + "reintentaré en " + meleeRetryMs + " ms"
+                        + (meleeSearchIncomplete ? " (búsqueda limitada)" : " (búsqueda agotada)"));
+                    return true;
+                }
+                GoToCombatApproach(target, targetRoute, 0.9f, combatSearchGuardCenter);
             }
             return true;
         }
@@ -4557,7 +4627,6 @@ namespace CompanionsMod
                 CancelBowDraw();
                 bowFiringStand = null;
                 bowFiringTargetEntityId = 0;
-                bowMeleeFallbackTargetEntityId = 0;
                 SetHeld(null);
                 MaintainOffhandItem(); // devolver la mano secundaria al ceder la defensa a huida
                 StopNav();
@@ -4728,62 +4797,56 @@ namespace CompanionsMod
             return true;
         }
 
-        bool CombatPathContextMatches(CombatPathCacheEntry cached, BlockPos guardCenter)
+        bool CombatPathContextMatches(CombatPathCacheEntry cached, BlockPos guardCenter,
+            Vec3d localCenter = null, double localRadius = 0d)
         {
-            if (guardCenter == null) return !cached.RadiusConstrained;
-            return cached.RadiusConstrained
-                && cached.RadiusCenterX == guardCenter.X
-                && cached.RadiusCenterY == guardCenter.Y
-                && cached.RadiusCenterZ == guardCenter.Z
-                && Math.Abs(cached.GuardRadius - comp.GuardianRadius) < 0.01f;
+            bool sameSearchContext = guardCenter == null
+                ? !cached.RadiusConstrained
+                : cached.RadiusConstrained
+                    && cached.RadiusCenterX == guardCenter.X
+                    && cached.RadiusCenterY == guardCenter.Y
+                    && cached.RadiusCenterZ == guardCenter.Z
+                    && Math.Abs(cached.GuardRadius - comp.GuardianRadius) < 0.01f;
+            if (!sameSearchContext) return false;
+
+            bool localConstrained = localCenter != null && localRadius > 0d;
+            bool sameLocalContext = !localConstrained
+                ? !cached.LocalRadiusConstrained
+                : cached.LocalRadiusConstrained
+                    && Math.Abs(cached.LocalRadius - localRadius) < 0.1d
+                    && (new Vec3d(cached.LocalCenterX, cached.LocalCenterY,
+                        cached.LocalCenterZ)).SquareDistanceTo(localCenter.X, localCenter.Y, localCenter.Z) <= 2.25d;
+            if (!sameLocalContext) return false;
+
+            // Una ruta positiva conserva su punto de destino y vuelve a calcularse desde
+            // la posición actual si el origen cambió. Un resultado negativo, en cambio,
+            // solo demuestra inaccesibilidad desde el origen y las burbujas usadas.
+            if (cached.Safe) return true;
+            return cached.SearchOrigin != null && entity?.Pos != null
+                && entity.Pos.XYZ.DistanceTo(cached.SearchOrigin) <= 2.5d;
         }
 
-        bool InvalidateCombatPathFailureAfterTargetRelocation(Entity hostile, long nowMs)
-        {
-            if (hostile == null || hostile.Pos == null
-                || !combatPathCache.TryGetValue(hostile.EntityId, out CombatPathCacheEntry cached)
-                || cached.Safe || cached.TargetPosition == null)
-                return false;
-
-            double moved = cached.TargetPosition.DistanceTo(hostile.Pos.XYZ);
-            if (moved < CombatNegativePathMoveInvalidationDistance) return false;
-
-            combatPathCache.Remove(hostile.EntityId);
-            ClearCombatTargetPathFailure(hostile);
-            LogCd("combat-path-relocated-no-bow-" + hostile.EntityId, 5f,
-                "invalido el fallo A* melee anterior de " + hostile.Code + " (id=" + hostile.EntityId
-                + "): el objetivo se desplazó " + moved.ToString("0.0")
-                + " bloques sin equipo de distancia; revalidaré su acceso desde la posición actual");
-            return true;
-        }
-
-        bool IsKnownUnreachableCombatTarget(Entity hostile, bool hasCompatibleBowAndAmmo)
+        bool IsKnownUnreachableCombatTarget(Entity hostile, BlockPos guardCenter = null,
+            bool allowUnrestrictedSearch = false, Vec3d localCenter = null, double localRadius = 0d)
         {
             if (hostile == null || !combatPathCache.TryGetValue(hostile.EntityId, out CombatPathCacheEntry cached))
                 return false;
-            if (cached.TargetInWater != IsEntityInSwimmableWater(hostile))
-            {
-                combatPathCache.Remove(hostile.EntityId);
-                ClearCombatTargetPathFailure(hostile);
-                LogCd("combat-water-cache-refresh-" + hostile.EntityId, 5f,
-                    "el objetivo cambió de superficie acuática; libero la caché negativa antes de filtrarlo para probar el grafo mixto");
-                return false;
-            }
-            BlockPos guardCenter = comp != null && comp.Role == CompanionRole.Guardian
-                && comp.GuardianMode == CompanionGuardianMode.Guard && comp.Order == CompanionOrder.Work
-                && !IsGuardSkinExcursionActive() ? PatrolCenter() : null;
-            if (!CombatPathContextMatches(cached, guardCenter) || cached.Safe) return false;
+            bool sameContext = CombatPathContextMatches(cached, guardCenter, localCenter, localRadius);
+            // Una búsqueda sin radio de patrulla es más permisiva que la búsqueda
+            // restringida al puesto. Si ni siquiera encontró acceso desde el mismo
+            // origen, el detector de presencia puede tratarla como inaccesible también
+            // dentro del puesto; el caso inverso no es válido.
+            if (!sameContext && allowUnrestrictedSearch && guardCenter != null
+                && !cached.RadiusConstrained && cached.SearchOrigin != null && entity?.Pos != null
+                && entity.Pos.XYZ.DistanceTo(cached.SearchOrigin) <= 2.5d)
+                sameContext = true;
+            if (!sameContext || cached.Safe
+                || cached.RetryAtMs <= (sapi?.World?.ElapsedMilliseconds ?? 0L)) return false;
 
-            long nowMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
-            if (cached.RetryAtMs <= nowMs) return false;
-
-            // Solo cambia la semántica de la caché cuando falta el kit de distancia.
-            // Con arco y munición se conserva íntegro el backoff de la versión pública.
-            if (!hasCompatibleBowAndAmmo && InvalidateCombatPathFailureAfterTargetRelocation(hostile, nowMs))
-                return false;
-
-            // Movimiento pequeño conserva el backoff para no disparar A* por vibraciones
-            // de la entidad. Una posición nueva y material puede volver a validarse en melee.
+            // El fallo pertenece al EntityId durante su enfriamiento, pero solo mientras
+            // el compañero siga cerca del origen de búsqueda y dentro del mismo contexto
+            // de patrulla. El movimiento del hostil por sí solo no reinicia el backoff;
+            // moverse el compañero a otra zona sí permite validar un nuevo acceso.
             return true;
         }
 
@@ -4811,7 +4874,6 @@ namespace CompanionsMod
             cachedEscortHostilePresence = false;
             bool hasOwner = ownerEnt != null && ownerEnt.Alive
                 && ownerEnt.Pos.Dimension == entity.Pos.Dimension;
-            bool hasRangedKitForCache = combatPathCache.Count == 0 || HasCombatBowAndAmmo();
 
             if (hasOwner)
             {
@@ -4822,7 +4884,7 @@ namespace CompanionsMod
                     {
                         if (hostile == null || !hostile.Alive || hostile.Pos.Dimension != entity.Pos.Dimension) continue;
                         cachedEscortHostilePresence = true;
-                        if (IsKnownUnreachableCombatTarget(hostile, hasRangedKitForCache) || !seen.Add(hostile.EntityId)) continue;
+                        if (IsKnownUnreachableCombatTarget(hostile) || !seen.Add(hostile.EntityId)) continue;
                         cachedEscortThreatCount++;
                         if (!cachedEscortHasSuperiorThreat && ShouldRetreatFromHostile(hostile, out _))
                             cachedEscortHasSuperiorThreat = true;
@@ -4839,7 +4901,7 @@ namespace CompanionsMod
                     cachedEscortHostilePresence = true;
                     // Sin dueño disponible solo se usa la presencia local para impedir
                     // desuello; se conservan los antiguos contadores tácticos en cero.
-                    if (!hasOwner || IsKnownUnreachableCombatTarget(hostile, hasRangedKitForCache)
+                    if (!hasOwner || IsKnownUnreachableCombatTarget(hostile)
                         || !seen.Add(hostile.EntityId)) continue;
                     cachedEscortThreatCount++;
                     if (!cachedEscortHasSuperiorThreat && ShouldRetreatFromHostile(hostile, out _))
@@ -4850,17 +4912,46 @@ namespace CompanionsMod
             escortThreatCountCooldown = 0.5f;
         }
 
+        void GetBestAvailableCombatOffense(out bool hasOffense, out int bestTier,
+            out float bestPower)
+        {
+            ItemStack melee = FindWeaponSlot()?.Itemstack;
+            hasOffense = melee?.Collectible != null;
+            bestTier = CompanionCompat.WeaponDamageTier(melee);
+            bestPower = melee?.Collectible == null ? 0f : CompanionCompat.AttackPower(melee);
+
+            ItemStack bow = FindBowSlot()?.Itemstack;
+            ItemStack arrow = bow != null ? FindArrowSlot()?.Itemstack : null;
+            if (bow?.Collectible == null || arrow?.Collectible == null) return;
+
+            // FindArrowSlot ya aplica la compatibilidad real entre el arco y la munición.
+            // Se evalúa el conjunto equipado, no un arco sin flechas.
+            int rangedTier = CompanionCompat.BowDamageTier(bow.Collectible);
+            float rangedPower = CompanionCompat.ProjectileDamage(bow.Collectible)
+                + CompanionCompat.ProjectileDamage(arrow.Collectible);
+            hasOffense = true;
+            if (rangedTier > bestTier || (rangedTier == bestTier && rangedPower > bestPower))
+            {
+                bestTier = rangedTier;
+                bestPower = rangedPower;
+            }
+        }
+
         bool ShouldRetreatFromHostile(Entity foe, out string reason)
         {
             reason = null;
             if (foe == null || comp == null) return false;
+            if (!HasUsableCombatKit())
+            {
+                reason = "no dispongo de arma cuerpo a cuerpo utilizable ni de arco con munición compatible";
+                return true;
+            }
             bool hasProfile = TryReadHostileAttackProfile(foe, out HostileAttackProfile profile);
             bool bear = (foe.Code?.Path ?? "").IndexOf("bear", StringComparison.OrdinalIgnoreCase) >= 0;
 
-            ItemSlot weaponSlot = FindWeaponSlot();
-            ItemStack weapon = weaponSlot?.Itemstack;
-            float weaponPower = weapon?.Collectible == null ? 0f : CompanionCompat.AttackPower(weapon);
-            int weaponTier = CompanionCompat.WeaponDamageTier(weapon);
+            GetBestAvailableCombatOffense(out bool hasOffensiveWeapon,
+                out int weaponTier, out float weaponPower);
+
             float averageArmorTier = comp.GetAverageArmorTier();
             EntityBehaviorHealth health = entity.GetBehavior<EntityBehaviorHealth>();
             float hp = health?.Health ?? 20f;
@@ -4871,7 +4962,7 @@ namespace CompanionsMod
                 // Respaldo deliberadamente conservador para osos si el mod de mob no
                 // expone sus tasks: no asumir que un guardia sin equipo puede vencerlo.
                 if (bear && (averageArmorTier < 2.5f)
-                    && (weapon == null || weaponPower < 6f || weaponTier < 2))
+                    && (!hasOffensiveWeapon || weaponPower < 6f || weaponTier < 2))
                 {
                     reason = "oso y equipo insuficiente";
                     return true;
@@ -4883,8 +4974,9 @@ namespace CompanionsMod
                 profile.Damage, profile.DamageTier, profile.ProjectileDamage);
             bool armorBelowAttackTier = profile.DamageTier > averageArmorTier + 0.05f;
             bool severeHit = expectedDamage >= Math.Max(3f, Math.Min(hp * 0.22f, maxHp * 0.18f));
-            bool weaponUnderTiered = weapon == null || weaponTier < profile.DamageTier;
-            bool weaponWeak = weapon == null || weaponPower < Math.Max(4.5f, profile.Damage * 0.65f);
+            bool weaponUnderTiered = !hasOffensiveWeapon || weaponTier < profile.DamageTier;
+            bool weaponWeak = !hasOffensiveWeapon
+                || weaponPower < Math.Max(4.5f, profile.Damage * 0.65f);
 
             if (bear && (averageArmorTier < 2.5f || severeHit) && (weaponUnderTiered || weaponWeak))
             {
@@ -4908,6 +5000,11 @@ namespace CompanionsMod
         {
             reason = null;
             if (foe == null || nearbyHostileCount < 2) return false;
+            if (!HasUsableCombatKit())
+            {
+                reason = "grupo hostil presente y no dispongo de equipo de combate utilizable";
+                return true;
+            }
 
             EntityBehaviorHealth health = entity.GetBehavior<EntityBehaviorHealth>();
             float currentHealthFraction = health != null && health.MaxHealth > 0f
@@ -4923,10 +5020,9 @@ namespace CompanionsMod
             bool lowHealth = healthFraction <= 0.65f;
             bool hasProfile = TryReadHostileAttackProfile(foe, out HostileAttackProfile profile);
             float averageArmorTier = comp?.GetAverageArmorTier() ?? 0f;
-            ItemStack weapon = FindWeaponSlot()?.Itemstack;
-            float weaponPower = weapon?.Collectible == null ? 0f : CompanionCompat.AttackPower(weapon);
-            int weaponTier = CompanionCompat.WeaponDamageTier(weapon);
-            bool poorWeapon = weapon == null || (hasProfile
+            GetBestAvailableCombatOffense(out bool hasOffensiveWeapon,
+                out int weaponTier, out float weaponPower);
+            bool poorWeapon = !hasOffensiveWeapon || (hasProfile
                 && (weaponTier < profile.DamageTier
                     || weaponPower < Math.Max(4.5f, profile.Damage * 0.65f)));
             bool poorArmor = hasProfile && profile.DamageTier > averageArmorTier + 0.05f;
@@ -4957,16 +5053,17 @@ namespace CompanionsMod
                 CancelBowDraw();
                 bowFiringStand = null;
                 bowFiringTargetEntityId = 0;
-                bowMeleeFallbackTargetEntityId = 0;
-                if (damageResponseCombatActive)
+                bool preservedSkin = SuspendSkinForPriorityInterruption("retirada táctica del Guardia");
+                if (!preservedSkin && damageResponseCombatActive)
                 {
-                    // La retirada por daño hostil conserva el módulo suspendido y sus
-                    // objetivos; ResetJob solo se mantiene para retiradas tácticas normales.
+                    // La retirada por daño hostil conserva también los demás módulos
+                    // suspendidos; para el resto de retiradas se mantiene el reinicio
+                    // heredado de sus estados temporales.
                     SetHeld(null);
                     StopNav();
                     Log("suspendo temporalmente el módulo de trabajo durante la retirada defensiva; conservaré su objetivo y progreso");
                 }
-                else
+                else if (!preservedSkin)
                 {
                     ResetJob();
                 }
@@ -5072,46 +5169,22 @@ namespace CompanionsMod
             return ShouldRetreatFromHostile(target, out _) && !HasNearbyCombatSupportPartner(14f);
         }
 
-        // Sin arco, el Guardia puede considerar melee a un hostil dentro de 24 bloques,
-        // pero jamás entra en combate por mera percepción: FindNearestCombatTarget debe
-        // confirmar una ruta A* hasta un stand de ataque válido antes de devolverlo.
-        // La longitud de ruta admite rodeos razonables por terreno/pasillos sin convertir
-        // el selector en una persecución indefinida.
-        const double GuardBowlessMeleeMaxDistance = 24.0d;
-        const double GuardBowlessMeleeMaxRouteLength = 36.0d;
-        const double GuardBowlessImmediateMeleeDistance = 7.0d;
-        const double GuardBowlessCaveMeleeMaxDistance = 24.0d;
-        const double GuardBowlessCaveMeleeMaxRouteLength = 42.0d;
-
         Entity FindNearestCombatTarget(Vec3d center, float horRange, float vertRange, float maxDistance3D,
-            BlockPos guardCenter, out Vec3d approachStand, out List<PathStep> approachPath)
+            BlockPos guardCenter, out Vec3d approachStand, out List<PathStep> approachPath,
+            Vec3d localCenter = null, double localRadius = 0d)
         {
             approachStand = null;
             approachPath = null;
             long nowMs = sapi.World.ElapsedMilliseconds;
-            bool quickBowReady = HasCombatBowAndAmmo();
-            bool guardBowlessMeleeOnly = !quickBowReady
-                && (IsGuardWorkProfile() || IsEscortCombatProfile());
-            CombatEnvironmentContext bowlessEnvironment = guardBowlessMeleeOnly
-                ? GetCombatEnvironmentContext(entity.Pos.XYZ) : default;
-            bool bowlessCaveApproach = guardBowlessMeleeOnly && bowlessEnvironment.Valid
-                && bowlessEnvironment.Kind == CombatEnvironmentKind.Cave;
-            double guardBowlessMeleeDistanceLimit = bowlessCaveApproach
-                ? GuardBowlessCaveMeleeMaxDistance : GuardBowlessMeleeMaxDistance;
-            double guardBowlessMeleeRouteLimit = bowlessCaveApproach
-                ? GuardBowlessCaveMeleeMaxRouteLength : GuardBowlessMeleeMaxRouteLength;
             Entity[] nearby = sapi.World.GetEntitiesAround(center, horRange, vertRange, e => IsHostile(e));
 
-            // Un foco pospuesto puede permanecer en memoria durante 45 s, pero eso no
-            // autoriza una persecución melee larga cuando Guardia/Escolta no tiene arco.
-            // En exterior se limita a contacto cercano; dentro de una cueva clasificada
-            // se permite una aproximación moderada por A*, con límites propios de ruta.
-            // Se conserva el EntityId pospuesto sin cambiar la prioridad de impactos nuevos.
-            float deferredRange = guardBowlessMeleeOnly
-                ? (float)guardBowlessMeleeDistanceLimit : Math.Max(horRange, 24f);
+            // El foco que fue interrumpido por un atacante real no se pierde. Se vuelve
+            // a incluir dentro de una ventana acotada aunque haya salido del radio corto
+            // usado para la búsqueda ordinaria; A* seguirá validando su acceso antes de
+            // permitir que el NPC reanude el ataque.
             Entity deferredTarget = TryGetDeferredCombatTarget(center,
-                deferredRange, guardBowlessMeleeOnly ? deferredRange : Math.Max(vertRange, 12f),
-                guardBowlessMeleeOnly ? deferredRange : 0f, guardCenter, nowMs);
+                Math.Max(horRange, 24f), Math.Max(vertRange, 12f), 0f, guardCenter, nowMs,
+                localCenter, localRadius);
 
             double targetLockGrace = (IsGuardWorkProfile() || IsEscortCombatProfile()) && fighting
                 && combatDiagnosticTargetEntityId != 0L ? CombatTargetLockGrace : 0d;
@@ -5123,51 +5196,6 @@ namespace CompanionsMod
             if (nearby == null || nearby.Length == 0) return null;
 
             long lockedTargetId = fighting ? combatDiagnosticTargetEntityId : 0L;
-            Entity immediateMeleeThreat = null;
-            if (guardBowlessMeleeOnly && IsGuardWorkProfile())
-            {
-                // En Guardia sin arco, un hostil melee ya próximo tiene prioridad sobre
-                // el arquero pospuesto que disparó desde atrás. De otro modo, el orden
-                // de foco pospuesto/represalia podía hacer abandonar un combate cuerpo
-                // a cuerpo válido para perseguir al tirador como si pudiera alcanzarlo
-                // con la falx. Si el bloqueo actual ya es un melee cercano, lo retenemos.
-                Entity currentLocked = lockedTargetId != 0L
-                    ? sapi?.World?.GetEntityById(lockedTargetId) : null;
-                if (currentLocked != null && currentLocked.Alive && IsHostile(currentLocked)
-                    && GetLearningEnemyArchetype(currentLocked) != 4d
-                    && (guardCenter == null || InsideGuardRadius(currentLocked.Pos.XYZ, guardCenter)))
-                {
-                    double lockCenterDistance = entity.Pos.XYZ.DistanceTo(currentLocked.Pos.XYZ);
-                    if (CombatMeleeBodyDistance(currentLocked, lockCenterDistance)
-                        <= GuardBowlessImmediateMeleeDistance)
-                        immediateMeleeThreat = currentLocked;
-                }
-
-                if (immediateMeleeThreat == null)
-                {
-                    double nearestImmediateBodyDistance = double.MaxValue;
-                    foreach (Entity candidate in nearby)
-                    {
-                        if (candidate == null || !candidate.Alive || !IsHostile(candidate)
-                            || GetLearningEnemyArchetype(candidate) == 4d
-                            || (guardCenter != null && !InsideGuardRadius(candidate.Pos.XYZ, guardCenter)))
-                            continue;
-                        double centerDistance = entity.Pos.XYZ.DistanceTo(candidate.Pos.XYZ);
-                        double bodyDistance = CombatMeleeBodyDistance(candidate, centerDistance);
-                        if (bodyDistance > GuardBowlessImmediateMeleeDistance
-                            || bodyDistance >= nearestImmediateBodyDistance) continue;
-                        immediateMeleeThreat = candidate;
-                        nearestImmediateBodyDistance = bodyDistance;
-                    }
-                }
-                if (immediateMeleeThreat != null)
-                    LogCd("combat-bowless-immediate-melee-" + immediateMeleeThreat.EntityId, 6f,
-                        "priorizo el enemigo melee cercano " + immediateMeleeThreat.Code
-                        + " antes que un atacante a distancia pospuesto; alcance corporal="
-                        + CombatMeleeBodyDistance(immediateMeleeThreat,
-                            entity.Pos.XYZ.DistanceTo(immediateMeleeThreat.Pos.XYZ)).ToString("0.0"));
-            }
-
             Entity allySupportTarget = null;
             if (lockedTargetId == 0L && comp?.IsHired == true && nearby.Length > 0)
             {
@@ -5248,12 +5276,18 @@ namespace CompanionsMod
             }
             if (nearby == null || nearby.Length == 0) return null;
 
+            // El bloqueo de cambios solo se aplica si el foco pospuesto sigue siendo
+            // candidato válido tras los límites del perfil y el reparto entre aliados.
+            Entity deferredSwitchLock = deferredTarget != null
+                && Array.FindIndex(nearby, e => e?.EntityId == deferredTarget.EntityId) >= 0
+                ? deferredTarget : null;
+
             float lockedTargetMaxDistance = maxDistance3D > 0f
                 ? maxDistance3D + (float)targetLockGrace : maxDistance3D;
-            bool urgentAlternative = lockedTargetId != 0L
+            bool urgentAlternative = lockedTargetId != 0L && deferredSwitchLock == null
                 && HasUrgentCombatAlternative(nearby, center, lockedTargetId, lockedTargetMaxDistance, guardCenter);
             Entity urgentRecentAttacker = FindNearestRecentCombatAttacker(
-                nearby, center, guardCenter, lockedTargetId, deferredTarget);
+                nearby, center, guardCenter, lockedTargetId, deferredSwitchLock);
 
             // La red de prioridad de objetivos solo interviene al iniciar un combate nuevo,
             // sin atacante inmediato ni foco pospuesto. Primero identifica al rival más
@@ -5300,7 +5334,9 @@ namespace CompanionsMod
                         double distance = center.DistanceTo(candidate.Pos.XYZ);
                         Entity competitor = candidate.EntityId == nearestCandidate.EntityId
                             ? secondNearestCandidate : nearestCandidate;
-                        double score = distance + GetCombatTargetPriorityPenalty(candidate, competitor) * 2.0d;
+                        // La prioridad aprendida es un desempate, no un sustituto de la
+                        // distancia ni de las reglas de atacante reciente/foco bloqueado.
+                        double score = distance + GetCombatTargetPriorityPenalty(candidate, competitor);
                         learnedTargetScores[candidate.EntityId] = score;
                         if (score < bestLearnedScore)
                         {
@@ -5325,13 +5361,6 @@ namespace CompanionsMod
                 && currentLockForSort.Alive && IsHostile(currentLockForSort);
             Array.Sort(nearby, (a, b) =>
             {
-                if (immediateMeleeThreat != null)
-                {
-                    bool aImmediateMelee = a?.EntityId == immediateMeleeThreat.EntityId;
-                    bool bImmediateMelee = b?.EntityId == immediateMeleeThreat.EntityId;
-                    if (aImmediateMelee != bImmediateMelee)
-                        return aImmediateMelee ? -1 : 1;
-                }
                 if (urgentRecentAttacker != null)
                 {
                     bool aRecent = a?.EntityId == urgentRecentAttacker.EntityId;
@@ -5346,7 +5375,7 @@ namespace CompanionsMod
                 }
                 else
                 {
-                    if (deferredTarget != null && !currentLockStillValid && !guardBowlessMeleeOnly)
+                    if (deferredTarget != null && !currentLockStillValid)
                     {
                         bool aDeferred = a?.EntityId == deferredTarget.EntityId;
                         bool bDeferred = b?.EntityId == deferredTarget.EntityId;
@@ -5364,7 +5393,7 @@ namespace CompanionsMod
                         bool bLocked = b?.EntityId == lockedTargetId;
                         if (aLocked != bLocked) return aLocked ? -1 : 1;
                     }
-                    else if (deferredTarget != null && !guardBowlessMeleeOnly)
+                    else if (deferredTarget != null)
                     {
                         bool aDeferred = a?.EntityId == deferredTarget.EntityId;
                         bool bDeferred = b?.EntityId == deferredTarget.EntityId;
@@ -5384,9 +5413,8 @@ namespace CompanionsMod
             });
 
             int testedCombatPaths = 0;
-            InvalidateDecisionLearningRangedKitContext(quickBowReady);
-            bool quickMeleeWeaponChecked = false;
-            bool quickMeleeWeaponReady = false;
+            bool quickBowChecked = false;
+            bool quickBowReady = false;
 
             // La caché es temporal para ambos resultados. Entidades muertas y entradas
             // inactivas se retiran; nunca se conserva un descarte permanente por EntityId.
@@ -5426,240 +5454,231 @@ namespace CompanionsMod
                 double dy = entity.Pos.Y - candidate.Pos.Y;
                 double dz = entity.Pos.Z - candidate.Pos.Z;
                 double distSq = dx * dx + dy * dy + dz * dz;
-                double meleeBodyDistance = CombatMeleeBodyDistance(candidate, Math.Sqrt(distSq));
-                bool rangedCandidate = GetLearningEnemyArchetype(candidate) == 4d;
-                double candidateMeleeDistanceLimit = guardBowlessMeleeOnly && rangedCandidate
-                    ? GuardBowlessMeleeMaxDistance : guardBowlessMeleeDistanceLimit;
-                bool isCurrentOwnedCombatRoute = IsCurrentCombatTarget(candidate)
-                    && navigating && path != null && pathIdx >= 0 && pathIdx < path.Count
-                    && navTarget != null && combatNavigationTargetEntityId == candidate.EntityId
-                    && combatNavigationTargetPosition != null && combatNavigationStand != null
-                    && navTarget.DistanceTo(combatNavigationStand) <= 0.45d
-                    && combatNavigationTargetPosition.DistanceTo(candidate.Pos.XYZ)
-                        <= CombatActiveMeleeRouteTargetDriftDistance
-                    && combatNavigationTargetInWater == IsEntityInSwimmableWater(candidate)
-                    && combatNavigationAllowsWaterTraversal && navAllowWaterTraversal
-                    && !waterEscapeRouteActive && !waterExitSearchActive
-                    && (guardCenter == null || InsideGuardRadius(candidate.Pos.XYZ, guardCenter))
-                    && MeasureCombatRouteLength(entity.Pos.XYZ, path, pathIdx)
-                        <= guardBowlessMeleeRouteLimit;
-                if (guardBowlessMeleeOnly
-                    && meleeBodyDistance > candidateMeleeDistanceLimit
-                    && !(isCurrentOwnedCombatRoute && !rangedCandidate))
-                {
-                    LogCd("combat-bowless-range-defer-" + candidate.EntityId, 8f,
-                        "aplazo el hostil " + candidate.Code + " (id=" + candidate.EntityId
-                        + "): no tengo arco utilizable y la distancia corporal="
-                        + meleeBodyDistance.ToString("0.0") + " supera el alcance táctico melee de "
-                        + candidateMeleeDistanceLimit.ToString("0.0")
-                        + (rangedCandidate
-                            ? "; no perseguiré a un arquero distante con un arma melee"
-                            : (bowlessCaveApproach
-                                ? "; estoy en una cueva: solo admitiré accesos moderados con ruta A* confirmada"
-                                : "; en exterior mantengo la prioridad para enemigos cercanos sin iniciar persecuciones largas")));
-                    continue;
-                }
                 bool isTacticalLockedTarget = lockedTargetId != 0L
                     && candidate.EntityId == lockedTargetId;
                 bool isDeferredTarget = deferredTarget != null
                     && candidate.EntityId == deferredTarget.EntityId;
-                double deferredCandidateLimit = guardBowlessMeleeOnly
-                    ? guardBowlessMeleeDistanceLimit : 24d;
                 double candidateMaxDistance = maxDistance3D > 0f
                     ? Math.Max(maxDistance3D + (isTacticalLockedTarget ? targetLockGrace : 0d),
-                        isDeferredTarget && !isCurrentOwnedCombatRoute ? deferredCandidateLimit : 0d)
+                        isDeferredTarget ? 24d : 0d)
                     : 0d;
                 if (candidateMaxDistance > 0d
                     && distSq > candidateMaxDistance * candidateMaxDistance) continue;
                 if (guardCenter != null && !InsideGuardRadius(candidate.Pos.XYZ, guardCenter)) continue;
 
                 bool recentAttackerProbePending = comp?.HasPendingRecentCombatAttackerPathProbe(candidate) == true;
-                bool flyingCandidate = IsFlyingCombatTarget(candidate);
-                bool canMeleeFlyingCandidate = !flyingCandidate
-                    || IsMeleeReachableCombatTarget(candidate, Math.Sqrt(distSq));
-                // Una línea de tiro real permite decidir el disparo en este mismo ciclo:
-                // no se gasta tiempo en buscar una casilla cuerpo a cuerpo cuando el arco
-                // ya puede resolver la amenaza desde la posición actual.
-                double shotDistance = BowShotDistance(entity.Pos.XYZ, candidate);
-                double minimumCandidateBowDistance = flyingCandidate ? 1.0 : 7.0;
-                bool inBowRange = shotDistance > minimumCandidateBowDistance;
-                if (inBowRange)
+
+                // La caché negativa debe consultarse ANTES de cualquier vía rápida
+                // de selección (incluida la prioridad del arco). De lo contrario, un
+                // enemigo sin acceso vuelve a ser devuelto por el bloque de arco en
+                // cada tick, aunque su EntityId ya tenga un fallo A* vigente.
+                bool hasCached = combatPathCache.TryGetValue(candidate.EntityId, out CombatPathCacheEntry cached);
+                if (hasCached && !CombatPathContextMatches(cached, guardCenter, localCenter, localRadius))
                 {
-                    bool bowShouldOwnTarget = !flyingCandidate || !canMeleeFlyingCandidate;
-                    if (quickBowReady && bowShouldOwnTarget)
+                    combatPathCache.Remove(candidate.EntityId);
+                    hasCached = false;
+                    cached = default;
+                }
+                // Solo un impacto nuevo, aún no consumido, puede abrir una validación
+                // extraordinaria. La memoria de represalia (45 s) conserva la hostilidad
+                // y prioridad defensiva, pero no demuestra que ahora exista acceso.
+                bool directRangedAccessNow = false;
+                bool directMeleeAccessNow = false;
+                if (hasCached && !cached.Safe && nowMs < cached.RetryAtMs
+                    && !recentAttackerProbePending)
+                {
+                    // Una ruta negativa anterior no puede bloquear un ataque que ahora
+                    // sí es físicamente ejecutable desde la posición actual. Esto cubre
+                    // tanto el alcance melee limpio como un tiro directo; no autoriza
+                    // perseguir al enemigo ni convierte una detección en ruta positiva.
+                    directMeleeAccessNow = IsMeleeReachableCombatTarget(candidate, Math.Sqrt(distSq))
+                        && HasMeleeLineOfSightFrom(entity.Pos.XYZ, candidate);
+                    if (directMeleeAccessNow)
                     {
-                        bool fallbackAlreadyConfirmed = bowMeleeFallbackTargetEntityId == candidate.EntityId;
-                        bool lineOfSightNow = HasClearShotFrom(entity.Pos.XYZ, candidate);
-                        if (!fallbackAlreadyConfirmed || lineOfSightNow)
-                        {
-                            // Con arco y flechas disponibles, un enemigo a distancia de tiro
-                            // no debe pagar primero la búsqueda de una casilla melee. Esa
-                            // búsqueda podía consumir miles de expansiones mientras el NPC
-                            // ejecutaba una escalera y además retrasaba la búsqueda de un
-                            // punto de tiro. TryFight decidirá entre disparo, posición de
-                            // tiro A* o fallback melee si este objetivo ya fue validado.
-                            if (recentAttackerProbePending)
-                                comp?.ConsumeRecentCombatAttackerPathProbe(candidate);
-                            ClearCombatTargetPathFailure(candidate);
-                            NoteNeuralCombatTargetSelection(candidate, nearestTargetId, neuralPreferredTargetId);
-                            if (!lineOfSightNow)
-                            {
-                                LogCd("combat-bow-priority-target-" + candidate.EntityId, 6f,
-                                    "priorizo el objetivo a distancia con arco equipado; la línea está bloqueada, buscaré un punto de tiro antes de calcular aproximación melee");
-                            }
-                            return candidate;
-                        }
+                        // El enemigo se volvió atacable desde la posición actual. No
+                        // repetir A*: devolverlo sin stand permite el ataque inmediato
+                        // que TryFight ya valida por alcance corporal y línea limpia.
+                        combatPathCache.Remove(candidate.EntityId);
+                        NoteNeuralCombatTargetSelection(candidate, nearestTargetId, neuralPreferredTargetId);
+                        LogCd("combat-direct-melee-access-" + candidate.EntityId, 5f,
+                            "el objetivo vuelve a ser atacable cuerpo a cuerpo desde la posición actual; limpio el fallo A* anterior");
+                        return candidate;
                     }
                 }
-
-                bool candidateInWater = IsEntityInSwimmableWater(candidate);
-                LogCd("combat-target-water-state-" + candidate.EntityId, 8f,
-                    "estado acuático del objetivo " + candidate.Code + " (id=" + candidate.EntityId + ")="
-                    + candidateInWater + "; pos=" + candidate.Pos.XYZ);
-                bool hasCached = combatPathCache.TryGetValue(candidate.EntityId, out CombatPathCacheEntry cached);
-                if (hasCached && cached.TargetInWater != candidateInWater)
-                {
-                    combatPathCache.Remove(candidate.EntityId);
-                    ClearCombatTargetPathFailure(candidate);
-                    hasCached = false;
-                    cached = default;
-                    LogCd("combat-water-state-refresh-" + candidate.EntityId, 5f,
-                        "el objetivo cambió entre superficie seca y agua; invalido su ruta/caché anterior para revalidar el acceso en el grafo mixto");
-                }
-                if (hasCached && !CombatPathContextMatches(cached, guardCenter))
-                {
-                    combatPathCache.Remove(candidate.EntityId);
-                    hasCached = false;
-                    cached = default;
-                }
-                if (hasCached && !quickBowReady
-                    && InvalidateCombatPathFailureAfterTargetRelocation(candidate, nowMs))
-                {
-                    hasCached = false;
-                    cached = default;
-                }
-                bool targetMoved = hasCached && cached.TargetPosition != null
-                    && cached.TargetPosition.DistanceTo(candidate.Pos.XYZ) > 1.5;
-                // La represalia existente conserva su excepción original. Un atacante
-                // reciente obtiene una sola comprobación A* pendiente por impacto real;
-                // no puede invalidar el backoff negativo en cada tick.
-                bool freshlyRetaliatory = comp?.IsRetaliatoryHostile(candidate) == true;
-                // Un resultado negativo no debe perder su enfriamiento por cada pequeño
-                // desplazamiento del enemigo. Esto era especialmente problemático para
-                // objetivos con movimiento continuo: el umbral de 1.5 bloques borraba
-                // el fallo y reiniciaba la retención antes de que pudiera ceder el foco.
-                // Los resultados positivos sí se vuelven a validar si el objetivo se mueve.
-                if (targetMoved && (cached.Safe || freshlyRetaliatory))
-                    ClearCombatTargetPathFailure(candidate);
                 if (hasCached && !cached.Safe && nowMs < cached.RetryAtMs
-                    && !freshlyRetaliatory && !recentAttackerProbePending)
+                    && !recentAttackerProbePending && !directMeleeAccessNow && HasCombatBowAndAmmo())
                 {
-                    // El mismo EntityId ya tiene una búsqueda negativa vigente. No repetir
-                    // A* mientras dure el backoff, aunque el enemigo se desplace. Si era el
-                    // objetivo del Guardia, liberar el foco permite probar otras amenazas;
-                    // la caché evita volver a engancharlo hasta el reintento programado.
+                    // Un fallo A* de aproximación no invalida una capacidad distinta:
+                    // si ahora existe línea de tiro limpia desde la posición actual,
+                    // el arco ya tiene acceso positivo y puede resolverlo sin navegar.
+                    bool rangedTarget = IsFlyingCombatTarget(candidate);
+                    double shotDistanceNow = BowShotDistance(entity.Pos.XYZ, candidate);
+                    double minimumShotDistanceNow = rangedTarget ? 1.8d : 2.8d;
+                    directRangedAccessNow = shotDistanceNow > minimumShotDistanceNow
+                        && HasClearShotFrom(entity.Pos.XYZ, candidate);
+                }
+                if (hasCached && !cached.Safe && nowMs < cached.RetryAtMs
+                    && !recentAttackerProbePending && !directMeleeAccessNow && !directRangedAccessNow)
+                {
                     long retryInMs = Math.Max(0L, cached.RetryAtMs - nowMs);
                     LogCd("combat-path-cache-skip-" + candidate.EntityId, 10f,
-                        "omito A* para el objetivo ya comprobado como inaccesible; id="
+                        "omito A* y la selección temprana de arco para el objetivo sin acceso confirmado; id="
                         + candidate.EntityId + "; fallo=" + cached.FailureCount
                         + "; próximo intento en=" + retryInMs + " ms");
-                    if (IsGuardWorkProfile() && IsCurrentCombatTarget(candidate))
+
+                    // Un foco sin una ruta positiva no puede mantener la tarea Combat.
+                    // Se libera para que el coordinador reanude el trabajo suspendido;
+                    // la entrada negativa impide que el mismo enemigo lo reclame otra vez.
+                    if (IsCurrentCombatTarget(candidate))
                     {
-                        // Solo una búsqueda incompleta conserva los 6 s de gracia: aún
-                        // puede quedar otra posición de ataque sin probar. Si la búsqueda
-                        // ya agotó sus candidatos, no hay ruta confirmable desde el puesto;
-                        // liberar ahora evita que un mob bajo tierra monopolice Combat.
-                        if (!cached.AStarSearchComplete
-                            && HoldCurrentCombatTargetAfterPathFailure(candidate, nowMs))
-                        {
-                            combatTargetValidationPending = true;
-                            LogCd("combat-target-lock-wait-" + candidate.EntityId, 3f,
-                                "mantengo el objetivo actual durante la gracia existente de revalidación; el fallo no fue un A* agotado");
-                            return null;
-                        }
                         TraceCombatTargetLost(cached.AStarSearchComplete
-                            ? "A* agotó las posiciones de ataque sin hallar una ruta; descarto temporalmente el hostil y libero el foco"
-                            : "terminó la gracia de revalidación; el objetivo sigue sin acceso confirmado y libero el foco");
-                    }
-                    else if (HoldCurrentCombatTargetAfterPathFailure(candidate, nowMs))
-                    {
-                        // Los demás perfiles y los fallos de navegación mantienen la gracia
-                        // original; solo un A* agotado del Guardia cede el objetivo de inmediato.
-                        combatTargetValidationPending = true;
-                        LogCd("combat-target-lock-wait-" + candidate.EntityId, 3f,
-                            "mantengo el objetivo actual durante el margen original de revalidación");
-                        return null;
+                            ? "A* confirmó que no hay una posición de ataque accesible; libero el foco durante el enfriamiento"
+                            : "la búsqueda/ruta no confirmó acceso; libero el foco durante el enfriamiento");
                     }
                     continue;
                 }
-                if (freshlyRetaliatory && hasCached && !cached.Safe)
+
+                if ((recentAttackerProbePending || directMeleeAccessNow || directRangedAccessNow)
+                    && hasCached && !cached.Safe)
                 {
-                    // La represalia preexistente renueva su decisión defensiva y conserva
-                    // la excepción original al backoff; el daño real usa la vía de un solo probe.
+                    // Un impacto real nuevo concede exactamente una revalidación A*;
+                    // una línea de golpe o tiro limpia concede acceso directo sin esperar
+                    // el backoff. La memoria de represalia por sí sola no borra la caché.
                     combatPathCache.Remove(candidate.EntityId);
                     hasCached = false;
-                    targetMoved = true;
+                    cached = default;
+                }
+
+                bool flyingCandidate = IsFlyingCombatTarget(candidate);
+                bool canMeleeFlyingCandidate = !flyingCandidate
+                    || IsMeleeReachableCombatTarget(candidate, Math.Sqrt(distSq));
+                if (flyingCandidate && !quickBowChecked)
+                {
+                    quickBowChecked = true;
+                    quickBowReady = HasCombatBowAndAmmo();
+                }
+
+                // Una línea de tiro real permite resolver el objetivo desde la posición
+                // actual. Si está bloqueada, no devolverlo todavía: primero se exige una
+                // posición de tiro y una ruta A* positiva, antes de conceder Combat.
+                double shotDistance = BowShotDistance(entity.Pos.XYZ, candidate);
+                double candidateBodyDistance = CombatMeleeBodyDistance(candidate, Math.Sqrt(distSq));
+                double minimumCandidateBowDistance = flyingCandidate
+                    ? (canMeleeFlyingCandidate ? 2.4 : 1.8) : 2.8;
+                bool inBowRange = candidateBodyDistance > minimumCandidateBowDistance;
+                if (inBowRange)
+                {
+                    if (!quickBowChecked)
+                    {
+                        quickBowChecked = true;
+                        quickBowReady = FindBowSlot()?.Itemstack != null && FindArrowSlot()?.Itemstack != null;
+                    }
+                    bool bowShouldOwnTarget = !flyingCandidate || !canMeleeFlyingCandidate;
+                    if (quickBowReady && bowShouldOwnTarget)
+                    {
+                        bool lineOfSightNow = HasClearShotFrom(entity.Pos.XYZ, candidate);
+                        if (lineOfSightNow)
+                        {
+                            // Acceso directo y limpio: no se necesita movimiento.
+                            if (recentAttackerProbePending)
+                                comp?.ConsumeRecentCombatAttackerPathProbe(candidate);
+                            NoteNeuralCombatTargetSelection(candidate, nearestTargetId, neuralPreferredTargetId);
+                            return candidate;
+                        }
+
+                        // Una posición de tiro ya calculada para este EntityId es
+                        // reutilizable mientras conserve rango y línea de tiro.
+                        bool cachedBowStandUsable = bowFiringTargetEntityId == candidate.EntityId
+                            && bowFiringStand != null
+                            && (localCenter == null || localRadius <= 0d
+                                || bowFiringStand.DistanceTo(localCenter) <= localRadius)
+                            && BowShotDistance(bowFiringStand, candidate) > (flyingCandidate ? 1.8d : 2.8d)
+                            && HasClearShotFrom(bowFiringStand, candidate);
+                        if (cachedBowStandUsable)
+                        {
+                            approachStand = bowFiringStand;
+                            NoteNeuralCombatTargetSelection(candidate, nearestTargetId, neuralPreferredTargetId);
+                            return candidate;
+                        }
+
+                        if (recentAttackerProbePending)
+                            comp?.ConsumeRecentCombatAttackerPathProbe(candidate);
+                        Vec3d validatedBowStand = FindBowFiringPosition(candidate, guardCenter,
+                            flyingCandidate ? 1.8f : 2.8f,
+                            out List<PathStep> validatedBowRoute, flyingCandidate,
+                            localCenter, localRadius);
+                        if (validatedBowStand != null && validatedBowRoute != null
+                            && validatedBowRoute.Count > 0)
+                        {
+                            approachStand = validatedBowStand;
+                            approachPath = validatedBowRoute;
+                            NoteNeuralCombatTargetSelection(candidate, nearestTargetId, neuralPreferredTargetId);
+                            LogCd("combat-bow-prevalidated-" + candidate.EntityId, 6f,
+                                "objetivo a distancia aceptado tras confirmar una posición de tiro y su ruta A*: "
+                                + validatedBowStand);
+                            return candidate;
+                        }
+
+                        // A distancia, la falta de una posición de tiro no autoriza
+                        // perseguir al objetivo con melee. Aplazar este foco permite
+                        // atender otra amenaza o reanudar el trabajo sin alejarse más.
+                        CacheTemporarilyUnengageableCombatTarget(candidate, 6000L,
+                            guardCenter, searchComplete: false,
+                            localCenter: localCenter, localRadius: localRadius);
+                        if (IsCurrentCombatTarget(candidate))
+                            TraceCombatTargetLost("sin línea ni posición de tiro A*; mantengo la regla de arco a distancia y cedo temporalmente el foco");
+                        LogCd("combat-bow-no-access-" + candidate.EntityId, 8f,
+                            "no hay línea de tiro ni posición de tiro con ruta A*; no convierto el objetivo lejano en melee");
+                        continue;
+                    }
+                }
+
+                if (inBowRange && !quickBowReady)
+                {
+                    // Sin arco y munición, la política no permite perseguir a distancia
+                    // con melee. Se reevalúa pronto para permitir el golpe si el enemigo
+                    // se aproxima por sí mismo al alcance corporal.
+                    CacheTemporarilyUnengageableCombatTarget(candidate, 2000L,
+                        guardCenter, searchComplete: false,
+                        localCenter: localCenter, localRadius: localRadius);
+                    if (IsCurrentCombatTarget(candidate))
+                        TraceCombatTargetLost("enemigo a distancia sin arco y flechas utilizables; cedo el foco hasta que entre en alcance melee");
+                    LogCd("combat-no-ranged-kit-long-target-" + candidate.EntityId, 8f,
+                        "sin equipo de arco utilizable, no persigo este objetivo a larga distancia; melee solo al acercarse");
+                    continue;
                 }
 
                 bool canApproachFlyingMeleeCandidate = flyingCandidate
                     && IsFlyingMeleeApproachable(candidate, Math.Sqrt(distSq));
                 if (flyingCandidate && !canMeleeFlyingCandidate
-                    && !canApproachFlyingMeleeCandidate && !quickBowReady)
+                    && !canApproachFlyingMeleeCandidate)
                 {
+                    // Un volador fuera del alcance corporal solo puede ser seleccionado
+                    // por tiro directo o por un punto de tiro con ruta A* ya confirmado.
+                    // Tener arco equipado no es, por sí solo, acceso al objetivo.
                     if (recentAttackerProbePending)
                         comp?.ConsumeRecentCombatAttackerPathProbe(candidate);
-                    CacheTemporarilyUnengageableCombatTarget(candidate, 7000L);
-                    LogCd("combat-flying-no-bow-" + candidate.EntityId, 20f,
-                        "no puedo alcanzar cuerpo a cuerpo a " + candidate.Code
-                        + " porque está volando y no tengo arco con flechas; lo aplazo para evitar perseguirlo en vano");
+                    CacheTemporarilyUnengageableCombatTarget(candidate, 6000L,
+                        guardCenter, searchComplete: false,
+                        localCenter: localCenter, localRadius: localRadius);
+                    if (IsCurrentCombatTarget(candidate))
+                        TraceCombatTargetLost("sin tiro directo ni posición de tiro A*; libero el foco del volador");
+                    LogCd("combat-flying-no-shot-access-" + candidate.EntityId, 12f,
+                        "el volador no tiene tiro directo ni punto de tiro con ruta A*; lo aplazo sin reclamar Combat");
                     continue;
-                }
-                if (flyingCandidate && !canMeleeFlyingCandidate && quickBowReady)
-                {
-                    // El enemigo sí es combatible a distancia, pero no se inicia una ruta
-                    // de aproximación melee: TryFight decidirá posición de tiro y arco.
-                    ClearCombatTargetPathFailure(candidate);
-                    NoteNeuralCombatTargetSelection(candidate, nearestTargetId, neuralPreferredTargetId);
-                    return candidate;
                 }
 
                 double cachedStandDistance = cached.Stand == null
                     ? double.MaxValue : cached.Stand.DistanceTo(candidate.Pos.XYZ);
-                List<PathStep> cachedCombatRoute = cached.Route;
-                Vec3d cachedCombatRouteOrigin = cached.RouteOrigin;
-                int cachedCombatRouteStartIndex = 0;
-                if (cachedCombatRoute == null && isCurrentOwnedCombatRoute)
-                {
-                    cachedCombatRoute = path;
-                    cachedCombatRouteOrigin = entity.Pos.XYZ;
-                    cachedCombatRouteStartIndex = pathIdx;
-                }
-                double cachedBowlessRouteLimit = guardBowlessMeleeRouteLimit;
-                bool cachedRouteWithinBowlessLimit = !guardBowlessMeleeOnly
-                    || (cachedCombatRoute != null && cachedCombatRouteOrigin != null
-                        && MeasureCombatRouteLength(cachedCombatRouteOrigin, cachedCombatRoute,
-                            cachedCombatRouteStartIndex) <= cachedBowlessRouteLimit);
                 bool cachedStandStillUsable = cached.Safe && cached.Stand != null
-                    && cachedRouteWithinBowlessLimit
+                    && (localCenter == null || localRadius <= 0d
+                        || cached.Stand.DistanceTo(localCenter) <= localRadius)
                     && CombatMeleeBodyDistanceFrom(cached.Stand, candidate, cachedStandDistance) <= 2.4d;
-                bool keepBowlessCombatRouteStand = !quickBowReady
-                    && (IsGuardWorkProfile() || IsEscortCombatProfile())
-                    && IsCurrentCombatTarget(candidate)
-                    && navigating && path != null && pathIdx < path.Count && navTarget != null
-                    && cached.Safe && cached.Stand != null && cached.TargetPosition != null
-                    && cachedRouteWithinBowlessLimit
-                    && cached.Stand.DistanceTo(navTarget) <= 0.45d
-                    && cached.TargetPosition.DistanceTo(candidate.Pos.XYZ)
-                        <= CombatActiveMeleeRouteTargetDriftDistance
-                    && CombatPathContextMatches(cached, guardCenter);
-                bool keepGuardCombatStand = (IsGuardWorkProfile() || IsEscortCombatProfile())
-                    && IsCurrentCombatTarget(candidate)
-                    && (cachedStandStillUsable || keepBowlessCombatRouteStand);
-                if (hasCached && cached.Safe && cached.Stand != null
-                    && (cachedStandStillUsable || keepBowlessCombatRouteStand)
+                bool keepGuardCombatStand = IsGuardWorkProfile()
+                    && IsCurrentCombatTarget(candidate) && cachedStandStillUsable;
+                if (hasCached && cachedStandStillUsable
                     && (nowMs < cached.RetryAtMs || keepGuardCombatStand))
                 {
-                    ClearCombatTargetPathFailure(candidate);
                     approachStand = cached.Stand;
                     // Mantener el mismo flanco mientras siga dentro del alcance melee.
                     // El antiguo criterio invalidaba el stand si el mob se movía >1.5
@@ -5676,60 +5695,62 @@ namespace CompanionsMod
                     return candidate;
                 }
 
-                // Si no hay arco utilizable con munición compatible (incluido el arco roto),
-                // comprobar una sola vez si existe arma melee. En ese caso el presupuesto se
-                // dedica a flancos de melee, nunca a buscar posiciones de tiro.
-                if (!quickBowReady && !quickMeleeWeaponChecked)
-                {
-                    quickMeleeWeaponChecked = true;
-                    quickMeleeWeaponReady = FindWeaponSlot()?.Itemstack != null;
-                }
-                bool noBowMeleeSearch = !quickBowReady && quickMeleeWeaponReady && !flyingCandidate;
-                if (noBowMeleeSearch)
-                    LogCd("combat-melee-only-search-" + candidate.EntityId, 8f,
-                        "sin arco utilizable o munición compatible y con arma melee disponible: amplío la búsqueda de flancos A*; la red solo puntuará posiciones con ruta y línea de golpe validadas");
-
                 // La detección de hostiles sigue ejecutándose en cada tick, pero la búsqueda
                 // de posiciones melee es deliberadamente más lenta: un A* vertical puede
                 // examinar miles de nodos y varios enemigos pueden competir por el mismo tick.
                 // El backoff de la entidad sigue evitando repetir un resultado negativo.
-                if (testedCombatPaths++ >= 1 || combatPathScanCd > 0f)
+                if (testedCombatPaths >= 1 || (combatPathScanCd > 0f && !recentAttackerProbePending))
                 {
-                    combatTargetValidationPending = true;
-                    // La espera normal entre escaneos no se considera un fallo de ruta
-                    // y no debe hacer cambiar de objetivo.
-                    if (IsCurrentCombatTarget(candidate)) return null;
+                    // Si el foco actual todavía no tiene resultado negativo ni ruta
+                    // obsoleta, puede esperar solo a que venza el cooldown global A*.
+                    // Esto evita un parpadeo de un tick sin restaurar la antigua gracia
+                    // de seis segundos que mantenía Combat tras fallar una ruta.
+                    if (testedCombatPaths == 0 && combatPathScanCd > 0f
+                        && IsCurrentCombatTarget(candidate))
+                    {
+                        combatTargetValidationPending = true;
+                        LogCd("combat-path-budget-wait-" + candidate.EntityId, 3f,
+                            "espero el cooldown breve del presupuesto A* antes de confirmar acceso; no detengo la navegación");
+                        return null;
+                    }
+                    // Un candidato que ya falló en este mismo ciclo o no es el foco
+                    // actual no puede mantener Combat sin una ruta positiva.
+                    if (IsCurrentCombatTarget(candidate))
+                        TraceCombatTargetLost("no hay presupuesto A* disponible para confirmar acceso; libero el foco sin detener otra tarea");
                     continue;
                 }
+                testedCombatPaths++;
                 combatPathScanCd = 0.75f;
                 if (recentAttackerProbePending)
                     comp?.ConsumeRecentCombatAttackerPathProbe(candidate);
                 bool searchIncomplete;
                 int previousUnreachableFailures = hasCached && !cached.Safe
                     ? Math.Max(0, cached.FailureCount) : 0;
-                // Primer intento barato; los reintentos elevan gradualmente el presupuesto
-                // para no convertir una ruta compleja en un descarte permanente. Un límite
-                // alcanzado se registra como búsqueda incompleta y conserva su backoff.
-                int baseCombatExpansionBudget = noBowMeleeSearch ? 2800 : 2200;
-                int combatExpansionGrowth = noBowMeleeSearch ? 900 : 1200;
+                // El combate a distancia conserva el presupuesto barato. En contacto
+                // cercano (o al validar el foco/atacante actual) necesitamos más margen:
+                // los logs de la sesión mostraron búsquedas cortadas en 2200 expansiones
+                // incluso con el hostil a menos de un bloque, lo que hacía perder Combat
+                // y volver a reclamarlo al tick siguiente. No se eleva MaxExpand global ni
+                // se prueban varios enemigos por tick: el máximo sigue siendo 7000.
+                bool closeCombatValidation = distSq <= 36d;
+                bool priorityCombatValidation = isTacticalLockedTarget || recentAttackerProbePending;
+                int initialCombatBudget = closeCombatValidation ? 3600
+                    : priorityCombatValidation ? 3000 : 2200;
                 int combatExpansionBudget = Math.Min(MaxExpand,
-                    baseCombatExpansionBudget + previousUnreachableFailures * combatExpansionGrowth);
-                int baseCombatPathChecks = noBowMeleeSearch ? 3 : 2;
-                int maxCombatPathChecks = noBowMeleeSearch ? 5 : 4;
-                int combatPathChecks = Math.Min(maxCombatPathChecks,
-                    baseCombatPathChecks + previousUnreachableFailures / 2);
-                int combatStandSearchRadius = noBowMeleeSearch ? 3 : 2;
-                Vec3d stand = FindAccessibleCombatStandNear(candidate.Pos.AsBlockPos, candidate, combatStandSearchRadius,
+                    initialCombatBudget + previousUnreachableFailures * 1200);
+                int combatPathChecks = Math.Min(4, 2 + previousUnreachableFailures / 2);
+                Vec3d stand = FindAccessibleCombatStandNear(candidate.Pos.AsBlockPos, candidate, 2,
                     combatPathChecks, combatExpansionBudget, guardCenter,
-                    out List<PathStep> route, out searchIncomplete,
-                    guardBowlessMeleeOnly ? guardBowlessMeleeRouteLimit : 0d);
+                    out List<PathStep> route, out searchIncomplete, localCenter, localRadius);
                 if (stand != null && CombatMeleeBodyDistanceFrom(stand, candidate,
                     stand.DistanceTo(candidate.Pos.XYZ)) > 2.4) stand = null;
 
                 int failureCount = stand != null ? 0
                     : (hasCached && !cached.Safe ? cached.FailureCount + 1 : 1);
                 long retryDelay = searchIncomplete
-                    ? Math.Min(8000L, 2000L * failureCount)
+                    ? (closeCombatValidation
+                        ? Math.Min(4000L, 1000L * failureCount)
+                        : Math.Min(8000L, 2000L * failureCount))
                     : Math.Min(15000L, 5000L * failureCount);
                 combatPathCache[candidate.EntityId] = new CombatPathCacheEntry
                 {
@@ -5737,7 +5758,7 @@ namespace CompanionsMod
                     AStarSearchComplete = stand == null && !searchIncomplete,
                     Stand = stand,
                     TargetPosition = candidate.Pos.XYZ.Clone(),
-                    TargetInWater = candidateInWater,
+                    SearchOrigin = entity.Pos.XYZ.Clone(),
                     RouteOrigin = stand != null ? entity.Pos.XYZ.Clone() : null,
                     Route = route,
                     RadiusConstrained = guardCenter != null,
@@ -5745,6 +5766,11 @@ namespace CompanionsMod
                     RadiusCenterY = guardCenter?.Y ?? 0,
                     RadiusCenterZ = guardCenter?.Z ?? 0,
                     GuardRadius = guardCenter != null ? comp.GuardianRadius : 0f,
+                    LocalRadiusConstrained = localCenter != null && localRadius > 0d,
+                    LocalCenterX = localCenter?.X ?? 0d,
+                    LocalCenterY = localCenter?.Y ?? 0d,
+                    LocalCenterZ = localCenter?.Z ?? 0d,
+                    LocalRadius = localRadius,
                     FailureCount = failureCount,
                     RetryAtMs = stand != null ? nowMs + 3000L : nowMs + retryDelay
                 };
@@ -5755,25 +5781,13 @@ namespace CompanionsMod
                         + "; id=" + candidate.EntityId + "; fallo=" + failureCount
                         + "; reintento=" + retryDelay + " ms"
                         + (searchIncomplete ? "; la búsqueda quedó limitada" : "; búsqueda de acceso agotada"));
-                    if (IsGuardWorkProfile() && IsCurrentCombatTarget(candidate) && !searchIncomplete)
-                    {
-                        // Búsqueda agotada: no hay una posición con línea de ataque y ruta
-                        // confirmada. No consumir la gracia completa contra un objetivo
-                        // inaccesible; HasGuardHostilePresenceInZone también lo excluirá
-                        // por EntityId durante el enfriamiento, y la patrulla podrá seguir.
-                        TraceCombatTargetLost("A* agotó las posiciones de ataque sin ruta accesible; cedo el objetivo y continúo la patrulla");
-                    }
-                    else if (HoldCurrentCombatTargetAfterPathFailure(candidate, nowMs))
-                    {
-                        combatTargetValidationPending = true;
-                        LogCd("combat-target-lock-wait-" + candidate.EntityId, 3f,
-                            "conservo el objetivo actual solo mientras la búsqueda de acceso siga incompleta; después podré cederlo");
-                        return null;
-                    }
+                    if (IsCurrentCombatTarget(candidate))
+                        TraceCombatTargetLost(searchIncomplete
+                            ? "A* no confirmó acceso dentro del presupuesto; libero Combat y reintentaré después del backoff"
+                            : "A* agotó las posiciones de ataque sin ruta accesible; libero Combat durante el backoff");
                     continue;
                 }
 
-                ClearCombatTargetPathFailure(candidate);
                 approachStand = stand;
                 approachPath = route;
                 NoteNeuralCombatTargetSelection(candidate, nearestTargetId, neuralPreferredTargetId);
@@ -5790,30 +5804,12 @@ namespace CompanionsMod
             return origin.DistanceTo(aimPoint);
         }
 
-        double MeasureCombatRouteLength(Vec3d origin, List<PathStep> route, int startIndex = 0)
-        {
-            if (origin == null || route == null) return double.MaxValue;
-            Vec3d previous = origin;
-            double total = 0d;
-            for (int i = Math.Max(0, startIndex); i < route.Count; i++)
-            {
-                PathStep step = route[i];
-                if (step.Target == null) return double.MaxValue;
-                if ((step.Kind == StepKind.Leap || step.Kind == StepKind.WaterLeap) && step.LeapFrom != null)
-                {
-                    total += previous.DistanceTo(step.LeapFrom);
-                    total += step.LeapFrom.DistanceTo(step.Target);
-                }
-                else total += previous.DistanceTo(step.Target);
-                previous = step.Target;
-            }
-            return total;
-        }
-
-        void GoToCombatApproach(Vec3d stand, List<PathStep> confirmedRoute, float stopDistance = 0.9f,
-            long combatTargetEntityId = 0L)
+        void GoToCombatApproach(Vec3d stand, List<PathStep> confirmedRoute,
+            float stopDistance, BlockPos guardCenter)
         {
             if (stand == null || entity?.Pos == null) return;
+            combatNavigationGuardContextKnown = true;
+            combatNavigationGuardCenter = guardCenter?.Copy();
             double arrivalTolerance = Math.Max(0.15, stopDistance);
             if (entity.Pos.XYZ.DistanceTo(stand) <= arrivalTolerance)
             {
@@ -5825,31 +5821,9 @@ namespace CompanionsMod
                 return;
             }
             if (confirmedRoute != null && confirmedRoute.Count > 0)
-                GoToWithPreparedPath(stand, FightSpeed, stopDistance, confirmedRoute,
-                    allowWaterTraversal: true, combatTargetEntityId: combatTargetEntityId);
+                GoToWithPreparedPath(stand, FightSpeed, stopDistance, confirmedRoute);
             else
-                GoTo(stand, FightSpeed, stopDistance, 1.5, allowWaterTraversal: true,
-                    combatTargetEntityId: combatTargetEntityId);
-        }
-
-        void AddCombatStandCandidate(Vec3d stand, Entity targetEntity, Vec3d me,
-            double bodyMinX, double bodyMaxX, double bodyMinZ, double bodyMaxZ,
-            double minBodyGap, double maxBodyGap, BlockPos requiredRadiusCenter,
-            List<(Vec3d stand, double score, double bodyGap)> candidates)
-        {
-            if (stand == null || candidates == null) return;
-            if (requiredRadiusCenter != null && !InsideGuardRadius(stand, requiredRadiusCenter)) return;
-            double nearestX = Math.Max(bodyMinX, Math.Min(stand.X, bodyMaxX));
-            double nearestZ = Math.Max(bodyMinZ, Math.Min(stand.Z, bodyMaxZ));
-            double edgeDx = stand.X - nearestX;
-            double edgeDz = stand.Z - nearestZ;
-            double bodyGap = Math.Sqrt(edgeDx * edgeDx + edgeDz * edgeDz);
-            if (bodyGap < minBodyGap || bodyGap > maxBodyGap) return;
-            if (CombatMeleeBodyDistanceFrom(stand, targetEntity, stand.DistanceTo(targetEntity.Pos.XYZ)) > 2.4d) return;
-            double moveDistanceSq = me.SquareDistanceTo(stand.X, stand.Y, stand.Z);
-            double verticalOffset = Math.Abs(stand.Y - targetEntity.Pos.Y);
-            double score = bodyGap * 1000.0 + moveDistanceSq + verticalOffset * 8.0;
-            candidates.Add((stand, score, bodyGap));
+                GoTo(stand, FightSpeed, stopDistance, 1.5);
         }
 
         /// <summary>
@@ -5859,7 +5833,8 @@ namespace CompanionsMod
         /// </summary>
         Vec3d FindAccessibleCombatStandNear(BlockPos target, Entity targetEntity, int radius,
             int maxPathChecks, int maxPathExpansions, BlockPos requiredRadiusCenter,
-            out List<PathStep> confirmedRoute, out bool searchIncomplete, double maximumRouteLength = 0d)
+            out List<PathStep> confirmedRoute, out bool searchIncomplete,
+            Vec3d localCenter = null, double localRadius = 0d)
         {
             confirmedRoute = null;
             searchIncomplete = false;
@@ -5880,7 +5855,6 @@ namespace CompanionsMod
             double bodyMaxY = targetEntity.Pos.Y + body.Y2;
             double bodyHalfX = Math.Max(Math.Abs(body.X1), Math.Abs(body.X2));
             double bodyHalfZ = Math.Max(Math.Abs(body.Z1), Math.Abs(body.Z2));
-            bool targetInWater = IsEntityInSwimmableWater(targetEntity);
             int bodyRadius = (int)Math.Ceiling(Math.Max(bodyHalfX, bodyHalfZ) + 1.0);
             int searchRadius = Math.Max(2, Math.Min(7, Math.Max(radius, bodyRadius)));
             int minStandY = Math.Max(target.Y - 4, (int)Math.Floor(bodyMinY) - 1);
@@ -5899,19 +5873,23 @@ namespace CompanionsMod
                     if (!TryStand(x, y, z, out double surface, out BlockPos door, out bool ladder)) continue;
                     if (door != null || ladder) continue;
                     Vec3d stand = new Vec3d(x + 0.5, surface, z + 0.5);
-                    AddCombatStandCandidate(stand, targetEntity, me, bodyMinX, bodyMaxX, bodyMinZ, bodyMaxZ,
-                        minBodyGap, maxBodyGap, requiredRadiusCenter, candidates);
-                }
+                    if (requiredRadiusCenter != null && !InsideGuardRadius(stand, requiredRadiusCenter)) continue;
+                    if (localCenter != null && localRadius > 0d
+                        && stand.DistanceTo(localCenter) > localRadius) continue;
 
-                // Los objetivos acuáticos también pueden recibir aproximaciones melee
-                // desde columnas de agua transitables. No se convierte el agua en suelo:
-                // se conserva el nodo Water y su validación de volumen/cuerpo.
-                if (targetInWater && TryGetWaterColumn(x, z, targetEntity.Pos.Y, 6,
-                    out _, out _, out double waterSurface))
-                {
-                    Vec3d waterStand = new Vec3d(x + 0.5, waterSurface, z + 0.5);
-                    AddCombatStandCandidate(waterStand, targetEntity, me, bodyMinX, bodyMaxX, bodyMinZ, bodyMaxZ,
-                        minBodyGap, maxBodyGap, requiredRadiusCenter, candidates);
+                    double nearestX = Math.Max(bodyMinX, Math.Min(stand.X, bodyMaxX));
+                    double nearestZ = Math.Max(bodyMinZ, Math.Min(stand.Z, bodyMaxZ));
+                    double edgeDx = stand.X - nearestX;
+                    double edgeDz = stand.Z - nearestZ;
+                    double bodyGap = Math.Sqrt(edgeDx * edgeDx + edgeDz * edgeDz);
+                    // No aceptar celdas que pisan la huella de la criatura ni puntos tan
+                    // alejados que obliguen al melee a intentar golpear desde fuera de rango.
+                    if (bodyGap < minBodyGap || bodyGap > maxBodyGap) continue;
+
+                    double moveDistanceSq = me.SquareDistanceTo(stand.X, stand.Y, stand.Z);
+                    double verticalOffset = Math.Abs(surface - targetEntity.Pos.Y);
+                    double score = bodyGap * 1000.0 + moveDistanceSq + verticalOffset * 8.0;
+                    candidates.Add((stand, score, bodyGap));
                 }
             }
             candidates.Sort((a, b) => a.score.CompareTo(b.score));
@@ -5930,9 +5908,12 @@ namespace CompanionsMod
                 candidates.Sort((a, b) => a.score.CompareTo(b.score));
             }
 
-            System.Func<Vec3d, bool> radiusFilter = requiredRadiusCenter == null
+            System.Func<Vec3d, bool> radiusFilter = requiredRadiusCenter == null && localCenter == null
                 ? null
-                : new System.Func<Vec3d, bool>(point => InsideGuardRadius(point, requiredRadiusCenter));
+                : new System.Func<Vec3d, bool>(point =>
+                    (requiredRadiusCenter == null || InsideGuardRadius(point, requiredRadiusCenter))
+                    && (localCenter == null || localRadius <= 0d
+                        || point.DistanceTo(localCenter) <= localRadius));
             int tested = 0;
             int lineChecks = 0;
             foreach (var candidate in candidates)
@@ -5955,18 +5936,9 @@ namespace CompanionsMod
                 NavSearchStats stats = new NavSearchStats();
                 List<PathStep> route = FindPath(me, candidate.stand, 0.8,
                     Math.Max(1, Math.Min(MaxExpand, maxPathExpansions)), stats,
-                    true, radiusFilter, allowWaterTraversal: true);
+                    true, radiusFilter);
                 if (route != null && route.Count > 0)
                 {
-                    double routeLength = MeasureCombatRouteLength(me, route);
-                    if (maximumRouteLength > 0d && routeLength > maximumRouteLength)
-                    {
-                        LogCd("combat-bowless-route-cap-" + targetEntity.EntityId, 5f,
-                            "rechazo esta aproximación melee aunque A* la validó: longitud="
-                            + routeLength.ToString("0.0") + " supera el límite táctico "
-                            + maximumRouteLength.ToString("0.0") + "; probaré otro flanco cercano");
-                        continue;
-                    }
                     confirmedRoute = route;
                     LogCd("combat-route-found-" + target, 4f,
                         "trayectoria A* confirmada hasta " + candidate.stand
@@ -5980,6 +5952,55 @@ namespace CompanionsMod
                     "candidata de aproximación no validada; " + stats.Summary());
             }
             return null;
+        }
+
+        /// <summary>
+        /// Única puerta de fallback para avanzar cuerpo a cuerpo si el selector entregó
+        /// un objetivo sin un stand. Nunca convierte la posición del enemigo en destino:
+        /// exige línea de golpe y una ruta del A* compartido, respetando el radio real del
+        /// Guardia cuando la orden activa es patrullar/proteger el puesto.
+        /// </summary>
+        bool TryFindValidatedCombatMeleeApproach(Entity target, BlockPos guardCenter,
+            out Vec3d stand, out List<PathStep> route, out bool searchIncomplete,
+            out long retryMs, Vec3d localCenter = null, double localRadius = 0d)
+        {
+            stand = null;
+            route = null;
+            searchIncomplete = false;
+            retryMs = 6000L;
+            if (target == null || !target.Alive || entity?.Pos == null) return false;
+
+            int previousFailures = combatPathCache.TryGetValue(target.EntityId,
+                out CombatPathCacheEntry previous) && !previous.Safe
+                && CombatPathContextMatches(previous, guardCenter, localCenter, localRadius)
+                ? Math.Max(0, previous.FailureCount) : 0;
+            double targetDistance = entity.Pos.XYZ.DistanceTo(target.Pos.XYZ);
+            bool closeCombatValidation = targetDistance <= 6d;
+            bool priorityCombatValidation = target.EntityId == combatDiagnosticTargetEntityId;
+            int initialBudget = closeCombatValidation ? 3600
+                : priorityCombatValidation ? 3000 : 2200;
+            int expansionBudget = Math.Min(MaxExpand, initialBudget + previousFailures * 1200);
+            int pathChecks = Math.Min(4, 2 + previousFailures / 2);
+            stand = FindAccessibleCombatStandNear(target.Pos.AsBlockPos, target, 2,
+                pathChecks, expansionBudget, guardCenter,
+                out route, out searchIncomplete, localCenter, localRadius);
+            if (stand != null && CombatMeleeBodyDistanceFrom(stand, target,
+                stand.DistanceTo(target.Pos.XYZ)) > 2.4d)
+            {
+                stand = null;
+                route = null;
+            }
+
+            if (stand != null) return true;
+
+            retryMs = searchIncomplete
+                ? (closeCombatValidation
+                    ? Math.Min(4000L, 1200L * (previousFailures + 1))
+                    : Math.Min(8000L, 2500L * (previousFailures + 1)))
+                : Math.Min(15000L, 6000L * (previousFailures + 1));
+            CacheTemporarilyUnengageableCombatTarget(target, retryMs, guardCenter,
+                searchComplete: !searchIncomplete, localCenter: localCenter, localRadius: localRadius);
+            return false;
         }
 
         /// <summary>
@@ -6052,8 +6073,9 @@ namespace CompanionsMod
         /// por distancia de disparo y coste de movimiento; solo se prueban unas pocas rutas A*
         /// para mantener acotado el coste cuando hay muchos hostiles.
         /// </summary>
-        Vec3d FindBowFiringPosition(Entity target, bool escort, float meleeSwitchDistance,
-            out List<PathStep> firingRoute, bool flyingTarget = false)
+        Vec3d FindBowFiringPosition(Entity target, BlockPos guardCenter, float meleeSwitchDistance,
+            out List<PathStep> firingRoute, bool flyingTarget = false,
+            Vec3d localCenter = null, double localRadius = 0d)
         {
             firingRoute = null;
             if (target == null || !target.Alive) return null;
@@ -6064,8 +6086,8 @@ namespace CompanionsMod
             double idealRange = 11.0;
             double minRange = flyingTarget ? 1.5 : meleeSwitchDistance + 1.0;
             // Estas distancias solo describen anillos de búsqueda de posiciones; no son
-            // un límite al alcance del proyectil.
-            BlockPos guardCenter = escort || IsGuardSkinExcursionActive() ? null : PatrolCenter();
+            // un límite al alcance del proyectil. El centro se propaga desde TryFight para
+            // conservar el contexto real (puesto, daño, tormenta, Escolta o excursión).
             var candidates = new List<(Vec3d stand, double score, double baseScore, double learnedPenalty)>();
             var sampledCells = new HashSet<(int x, int y, int z)>();
 
@@ -6110,6 +6132,8 @@ namespace CompanionsMod
 
                             Vec3d stand = new Vec3d(x + 0.5, surface, z + 0.5);
                             if (guardCenter != null && !InsideGuardRadius(stand, guardCenter)) continue;
+                            if (localCenter != null && localRadius > 0d
+                                && stand.DistanceTo(localCenter) > localRadius) continue;
                             // El rango del arco es tridimensional y parte de los ojos del
                             // tirador. Para voladores se prueban también las superficies
                             // del terreno bajo la criatura, no solo su altura de vuelo.
@@ -6160,12 +6184,15 @@ namespace CompanionsMod
                 }
 
                 blockedCells.Clear();
-                System.Func<Vec3d, bool> radiusFilter = guardCenter == null
+                System.Func<Vec3d, bool> radiusFilter = guardCenter == null && localCenter == null
                     ? null
-                    : new System.Func<Vec3d, bool>(point => InsideGuardRadius(point, guardCenter));
+                    : new System.Func<Vec3d, bool>(point =>
+                        (guardCenter == null || InsideGuardRadius(point, guardCenter))
+                        && (localCenter == null || localRadius <= 0d
+                            || point.DistanceTo(localCenter) <= localRadius));
                 NavSearchStats stats = new NavSearchStats();
                 List<PathStep> route = FindPath(current, candidate.stand, 0.9, MaxExpand, stats,
-                    true, radiusFilter, allowWaterTraversal: true);
+                    true, radiusFilter);
                 if (route != null && route.Count > 0)
                 {
                     firingRoute = route;
@@ -6181,7 +6208,7 @@ namespace CompanionsMod
                         // no a la puntuación neuronal.
                         blockedCells.Clear();
                         List<PathStep> geometricRoute = FindPath(current, geometricBestFiringStand,
-                            0.9, MaxExpand, new NavSearchStats(), true, radiusFilter, allowWaterTraversal: true);
+                            0.9, MaxExpand, new NavSearchStats(), true, radiusFilter);
                         if (geometricRoute != null && geometricRoute.Count > 0)
                         {
                             GetDecisionLearning()?.NoteDecisionChanged(DecisionLearningDomain.Combat);
@@ -6477,7 +6504,8 @@ namespace CompanionsMod
             return Math.Sqrt(-2d * Math.Log(u1)) * Math.Cos(2d * Math.PI * u2);
         }
 
-        void FireArrow(ItemSlot bowSlot, ItemSlot arrowSlot, Entity target, double distance)
+        void FireArrow(ItemSlot bowSlot, ItemSlot arrowSlot, Entity target, double distance,
+            BlockPos combatSearchGuardCenter)
         {
             if (bowSlot?.Itemstack == null || arrowSlot?.Itemstack == null
                 || target == null || !target.Alive)
@@ -6508,7 +6536,7 @@ namespace CompanionsMod
             catch (Exception ex) { Log("código de proyectil inválido " + arrowEntityCode + ": " + ex.Message); }
             if (arrowType == null)
             {
-                Log("no existe la entidad de proyectil de la flecha " + arrowEntityCode + "; cambio a melee");
+                Log("no existe la entidad de proyectil de la flecha " + arrowEntityCode + "; cancelo el disparo y mantengo la regla de distancia");
                 CancelBowDraw();
                 bowReloadTimer = BowReleaseCooldown;
                 return;
@@ -6531,15 +6559,17 @@ namespace CompanionsMod
                     || IsMeleeReachableCombatTarget(target, entity.Pos.XYZ.DistanceTo(target.Pos.XYZ));
                 if (flying && !flyingMeleeReachable)
                 {
-                    CacheTemporarilyUnengageableCombatTarget(target, 6000L);
+                    CacheTemporarilyUnengageableCombatTarget(target, 6000L, combatSearchGuardCenter);
                     LogCd("combat-bow-ballistic-unavailable-" + target.EntityId, 8f,
                         "no existe una trayectoria balística viable con la física del proyectil contra el objetivo volador; reintentaré más tarde");
                 }
                 else
                 {
-                    bowMeleeFallbackTargetEntityId = target.EntityId;
-                    LogCd("combat-bow-ballistic-melee-fallback-" + target.EntityId, 6f,
-                        "el arco no puede alcanzar físicamente al objetivo con su velocidad, caída y arrastre; cambio a melee sin gastar munición");
+                    CacheTemporarilyUnengageableCombatTarget(target, 6000L, combatSearchGuardCenter);
+                    if (IsGuardWorkProfile() && IsCurrentCombatTarget(target))
+                        TraceCombatTargetLost("sin solución balística física; conservo la regla de arco a distancia y cedo el foco temporalmente");
+                    LogCd("combat-bow-ballistic-unavailable-" + target.EntityId, 6f,
+                        "el arco no tiene una trayectoria balística viable; no convierto un objetivo lejano en melee");
                 }
                 CancelBowDraw();
                 bowReloadTimer = 0.35f;
@@ -6550,7 +6580,7 @@ namespace CompanionsMod
             IProjectile projectile = arrowEntity as IProjectile;
             if (arrowEntity == null || projectile == null)
             {
-                Log("no se pudo crear el proyectil " + arrowEntityCode + "; cambio a melee");
+                Log("no se pudo crear el proyectil " + arrowEntityCode + "; cancelo el disparo y mantengo la regla de distancia");
                 CancelBowDraw();
                 bowReloadTimer = BowReleaseCooldown;
                 return;
@@ -6613,8 +6643,6 @@ namespace CompanionsMod
             // El arma sí ejecutó la acción táctica Bow; Aim queda pendiente hasta atribuir
             // el impacto de este proyectil exacto.
             RecordCombatLearningOutcome(DecisionLearningOutcome.Success, target);
-            bowMeleeFallbackTargetEntityId = 0L;
-
             bool bowWillBreak = bowStack.Collectible.GetMaxDurability(bowStack) > 0
                 && bowStack.Collectible.GetRemainingDurability(bowStack) <= 1;
             bowStack.Collectible.DamageItem(sapi.World, entity, bowSlot);
@@ -6624,11 +6652,6 @@ namespace CompanionsMod
                 entity.Attributes.SetBool("companion:archery-bow-broken", true);
                 SayArcheryOncePerGameDay("bow-broken", "msg-bow-broken");
             }
-
-            // Consumir la última flecha o romper el arco debe invalidar el contexto
-            // neuronal en este mismo disparo, no esperar el refresco periódico.
-            if (bowWillBreak || arrowSlot.Itemstack == null)
-                InvalidateDecisionLearningRangedKitContext(HasCombatBowAndAmmo());
 
             CancelBowDraw();
             bowReloadTimer = BowReleaseCooldown;
@@ -6704,6 +6727,23 @@ namespace CompanionsMod
 
         bool TryFlee(float dt, Entity preferredThreat = null, bool preserveWorkState = false)
         {
+            if (temporalStormSafetyActive)
+            {
+                // Ningún caller puede convertir la protección de tormenta en una huida.
+                // El módulo StormSafety mantiene la proximidad del dueño y TryFight atiende
+                // la amenaza usando el motor de combate común.
+                if (fleeing)
+                {
+                    CompleteSurvivalLearningObservation(DecisionLearningAction.Flee,
+                        DecisionLearningOutcome.Interrupted);
+                    fleeing = false;
+                    fleeTimer = 0f;
+                    fleeThreatEntityId = 0L;
+                }
+                damageResponseFleeActive = false;
+                return false;
+            }
+
             bool recollectionDefense = comp?.IsHired == true
                 && comp.Role == CompanionRole.Harvester
                 && comp.Order == CompanionOrder.Work
@@ -6761,11 +6801,11 @@ namespace CompanionsMod
                     foe = null;
             }
 
-            // Una vez interrumpido el trabajo por daño, no reanudarlo solo porque el
-            // atacante original haya dejado de golpear o salido del radio genérico de huida.
-            // Mantener defensa/retirada mientras quede cualquier hostil dentro del alcance.
+            // Una respuesta de daño puede prolongar la retirada hasta 25 bloques, pero
+            // solo mientras siga presente un atacante real de la memoria reciente. No
+            // mantener Flee por cualquier hostil ajeno/inaccesible que nunca causó daño.
             if (foe == null && (preserveWorkState || damageResponseFleeActive))
-                foe = FindNearestHostileForDamageDefense();
+                foe = FindNearestRecentDamageThreatForDefense();
 
             // El aprendizaje solo puede adelantar la detección de huida unos cuatro
             // bloques. Nunca reduce los radios originales ni altera la defensa cercana.
@@ -6787,8 +6827,6 @@ namespace CompanionsMod
                         + fleeRisk.ToString("0.00") + "; confianza=" + fleeConfidence.ToString("0.00"));
                 }
             }
-            if (temporalStormSafetyActive) temporalStormFleeThreat = foe;
-
             // Si la única amenaza registrada está lejos de nosotros, cancelar la huida
             // genérica y devolver el control al protocolo de tormenta para continuar
             // la ruta hacia el dueño. No conservar el destino de superficie anterior.
@@ -6833,7 +6871,6 @@ namespace CompanionsMod
                 {
                     fleeing = false;
                     recollectionDefenseFleeRequested = false;
-                    if (temporalStormSafetyActive) temporalStormFleeThreat = null;
                     StopNav(); // cancelar el destino de huida antes de reanudar trabajo/seguimiento
                     CompleteSurvivalLearningObservation(DecisionLearningAction.Flee,
                         DecisionLearningOutcome.Success);
@@ -6890,7 +6927,7 @@ namespace CompanionsMod
                     StopNav();
                     Log("suspendo temporalmente el módulo de trabajo por daño hostil; conservaré su objetivo y progreso durante la retirada");
                 }
-                else
+                else if (!SuspendSkinForPriorityInterruption("huida táctica"))
                 {
                     CaptureGrassWorkReturnAfterFlee();
                     ResetJob();
@@ -6981,8 +7018,8 @@ namespace CompanionsMod
             double[] distances = { 3.5, 5.0 };
             var candidates = new List<(Vec3d stand, double score, float[] features,
                 double baseScore, double learnedPenalty)>();
-            bool learnedSeparateSelection = HasDecisionLearningExperience(
-                DecisionLearningDomain.Combat, DecisionLearningAction.Separate);
+            bool learnedFleeSelection = HasDecisionLearningExperience(
+                DecisionLearningDomain.Combat, DecisionLearningAction.Flee);
             Vec3d bestUnlearnedStand = null;
             double bestUnlearnedScore = double.MaxValue;
             double bestUnlearnedPenalty = 0d;
@@ -7015,17 +7052,17 @@ namespace CompanionsMod
                     }
                     if (duplicate) continue;
 
-                    // Prefer the candidate that opens distance from the enemy without
+                    // Prefer a nearby retreat candidate that opens distance from the enemy without
                     // forcing a long detour or a change of floor. Antes de tener muestras
                     // balanceadas no construir vectores ni consultar el mapa por cada stand.
-                    float[] learningFeatures = learnedSeparateSelection
-                        ? BuildCombatPositionLearningFeatures(foe, DecisionLearningAction.Separate,
+                    float[] learningFeatures = learnedFleeSelection
+                        ? BuildCombatPositionLearningFeatures(foe, DecisionLearningAction.Flee,
                             stand, threatDistance, true)
                         : null;
                     double baseScore = travelDistance * 0.65
                         - (threatDistance - currentThreatDistance) * 2.2
                         + Math.Abs(surface - position.Y) * 1.5;
-                    double learnedPenalty = learnedSeparateSelection
+                    double learnedPenalty = learnedFleeSelection
                         ? GetLearnedRiskPenalty(learningFeatures, 1.25d) : 0d;
                     if (baseScore < bestUnlearnedScore)
                     {
@@ -7045,7 +7082,7 @@ namespace CompanionsMod
                 if (tested++ >= 4) break;
                 List<PathStep> route = FindPath(position, candidate.stand, 0.8, 1800);
                 float[] learningFeatures = candidate.features ?? BuildCombatPositionLearningFeatures(
-                    foe, DecisionLearningAction.Separate, candidate.stand,
+                    foe, DecisionLearningAction.Flee, candidate.stand,
                     candidate.stand.DistanceTo(foe.Pos.XYZ), true);
                 if (route == null || route.Count == 0)
                 {
@@ -7053,12 +7090,12 @@ namespace CompanionsMod
                     continue;
                 }
 
-                bool neuralReversedSeparationRanking = learnedSeparateSelection
+                bool neuralReversedRetreatRanking = learnedFleeSelection
                     && bestUnlearnedStand != null
                     && candidate.stand.DistanceTo(bestUnlearnedStand) > 0.75d
                     && bestUnlearnedPenalty - candidate.learnedPenalty
                         > candidate.baseScore - bestUnlearnedScore + 0.01d;
-                if (neuralReversedSeparationRanking)
+                if (neuralReversedRetreatRanking)
                 {
                     // Confirmar que la alternativa geométrica original también tenía
                     // una ruta válida. Si no, el cambio fue consecuencia de A* y no de
@@ -7067,8 +7104,8 @@ namespace CompanionsMod
                     if (geometricRoute != null && geometricRoute.Count > 0)
                     {
                         GetDecisionLearning()?.NoteDecisionChanged(DecisionLearningDomain.Combat);
-                        LogCd("neural-separate-choice-" + foe.EntityId, 8f,
-                            "Decision Learning cambió el punto de separación: descartó una alternativa geométrica también transitable por su mayor riesgo aprendido");
+                        LogCd("neural-flee-retreat-choice-" + foe.EntityId, 8f,
+                            "Decision Learning cambió el punto de retirada local: descartó una alternativa geométrica también transitable por su mayor riesgo aprendido");
                     }
                 }
                 GoToWithPreparedPath(candidate.stand, FleeSpeed, 0.75f, route);
@@ -7088,95 +7125,16 @@ namespace CompanionsMod
 
         void RunAwayFrom(Entity foe)
         {
-            Vec3d p = entity.Pos.XYZ;
-            // Cualquier respuesta de huida puede originarse en una celda somera. Usar
-            // la misma muestra cacheada que distingue Wade evita que StartNode vuelva
-            // a rechazar el inicio como terreno líquido sin apoyo. En seco, el motor
-            // conserva exactamente la búsqueda terrestre original.
-            bool allowWaterTraversal = IsEntityInSwimmableWater(entity)
-                || IsCachedShallowWadingContact();
-
-            // La retirada médica puede empezar en una poza o columna somera dentro
-            // de una cueva. Si ya hay una ruta mixta válida, no recalcularla cada tick
-            // ni sustituirla por un destino basado en la altura exterior del terreno.
-            if (allowWaterTraversal && retreating
-                && coordinatedTaskOwner == AutonomyIntent.HealthRetreat
-                && combatNavigationTargetEntityId == 0L
-                && navAllowWaterTraversal && !waterEscapeRouteActive && !waterExitSearchActive
-                && navigating && path != null && pathIdx >= 0 && pathIdx < path.Count)
-            {
-                LogCd("health-retreat-mixed-route-hold", 8f,
-                    "conservo la ruta mixta de retirada médica ya confirmada; no recalculo desde el mismo punto cada tick");
-                return;
-            }
-
             if (temporalStormSafetyActive)
             {
-                IServerPlayer ownerPlayer = sapi.World.PlayerByUid(comp.OwnerUid) as IServerPlayer;
-                Entity owner = ownerPlayer?.Entity;
-                if (owner != null && owner.Pos.Dimension == entity.Pos.Dimension)
-                {
-                    // Durante una tormenta, una retirada no puede enviar al NPC a la
-                    // superficie. Si aún está lejos, la dirección segura es volver al
-                    // propietario por la navegación compartida (incluidas escaleras).
-                    double ownerDistance = p.DistanceTo(owner.Pos.XYZ);
-                    if (ownerDistance > TemporalStormOwnerStopDistance + 0.35)
-                    {
-                        GoTo(owner.Pos.XYZ, RunSpeed, TemporalStormOwnerStopDistance, 0.65);
-                        LogCd("storm-flee-return-owner", 8f,
-                            "la amenaza me supera, pero durante la tormenta regreso al refugio del dueño en vez de huir hacia la superficie");
-                        return;
-                    }
-
-                    // Si ya está junto al dueño, realiza solo una evasión corta dentro
-                    // de su entorno. Conserva la altura del refugio: no usa el mapa de
-                    // altura exterior ni crea un destino a 16 bloques de distancia.
-                    double dx = p.X - foe.Pos.X;
-                    double dz = p.Z - foe.Pos.Z;
-                    double len = Math.Sqrt(dx * dx + dz * dz);
-                    if (len < 0.1) { dx = 1; dz = 0; len = 1; }
-                    const double localRetreatRadius = 2.5;
-                    double targetX = owner.Pos.X + dx / len * localRetreatRadius;
-                    double targetZ = owner.Pos.Z + dz / len * localRetreatRadius;
-                    GoTo(new Vec3d(targetX, owner.Pos.Y, targetZ), FleeSpeed, 0.9f, 2.0);
-                    LogCd("storm-flee-local-owner", 8f,
-                        "me aparto unos pasos de la amenaza, pero permanezco dentro del refugio y cerca del dueño");
-                    return;
-                }
-
-                // Sin dueño conectado en esta dimensión, intenta refugiarse en el hogar
-                // o cama asignados, no en una altura exterior calculada desde la superficie.
-                BlockPos fallback = comp.HomePos ?? comp.BedPos;
-                if (fallback != null)
-                {
-                    if (temporalStormHomeStand == null && temporalStormHomeStandRetry <= 0f)
-                    {
-                        temporalStormHomeStand = FindStandNear(fallback, 4, true);
-                        if (temporalStormHomeStand == null) temporalStormHomeStandRetry = 5f;
-                    }
-                    if (temporalStormHomeStand != null)
-                    {
-                        GoTo(temporalStormHomeStand, RunSpeed, 1.5f, 0.75);
-                        LogCd("storm-flee-return-home", 10f,
-                            "sin acceso al dueño; durante la tormenta regreso al punto de hogar asignado");
-                    }
-                    else
-                    {
-                        StopNav();
-                        LogCd("storm-flee-home-no-access", 15f,
-                            "no encuentro una ruta al hogar; permanezco aquí en vez de huir hacia la superficie");
-                    }
-                }
-                else
-                {
-                    StopNav();
-                    LogCd("storm-flee-no-safe-anchor", 15f,
-                        "no tengo dueño ni hogar accesible; permanezco aquí y me defiendo de amenazas inmediatas");
-                }
+                LogCd("storm-runaway-suppressed", 8f,
+                    "omito la huida durante la tormenta y permanezco con el dueño; la amenaza debe resolverse con Combat");
                 return;
             }
 
-            if (navigating && !allowWaterTraversal && foe.Pos.XYZ.DistanceTo(p) >= 7) return;
+            Vec3d p = entity.Pos.XYZ;
+
+            if (navigating && foe.Pos.XYZ.DistanceTo(p) >= 7) return;
 
             double fleeDx = p.X - foe.Pos.X, fleeDz = p.Z - foe.Pos.Z;
             double fleeLen = Math.Sqrt(fleeDx * fleeDx + fleeDz * fleeDz);
@@ -7203,12 +7161,10 @@ namespace CompanionsMod
                     double dirZ = fleeDx / fleeLen * Math.Sin(angle) + fleeDz / fleeLen * Math.Cos(angle);
                     int candidateX = (int)Math.Floor(p.X + dirX * 16d);
                     int candidateZ = (int)Math.Floor(p.Z + dirZ * 16d);
-                    int candidateY = allowWaterTraversal
-                        ? (int)Math.Floor(p.Y)
-                        : sapi.World.BlockAccessor.GetTerrainMapheightAt(new BlockPos(candidateX, 0, candidateZ)) + 1;
+                    int candidateY = sapi.World.BlockAccessor.GetTerrainMapheightAt(
+                        new BlockPos(candidateX, 0, candidateZ)) + 1;
                     Vec3d candidate = new Vec3d(candidateX + 0.5, candidateY, candidateZ + 0.5);
-                    List<PathStep> route = FindPath(p, candidate, 2.0, 2400, null,
-                        allowWaterTraversal: allowWaterTraversal);
+                    List<PathStep> route = FindPath(p, candidate, 2.0, 2400);
                     if (route == null || route.Count == 0) continue;
                     if (Math.Abs(angle) < 0.01d) straightFleePathValid = true;
 
@@ -7231,9 +7187,7 @@ namespace CompanionsMod
             {
                 int tx = (int)(p.X + fleeDx / fleeLen * 16);
                 int tz = (int)(p.Z + fleeDz / fleeLen * 16);
-                int ty = allowWaterTraversal
-                    ? (int)Math.Floor(p.Y)
-                    : sapi.World.BlockAccessor.GetTerrainMapheightAt(new BlockPos(tx, 0, tz)) + 1;
+                int ty = sapi.World.BlockAccessor.GetTerrainMapheightAt(new BlockPos(tx, 0, tz)) + 1;
                 fleeDestination = new Vec3d(tx + 0.5, ty, tz + 0.5);
                 fleeFeatures = BuildFleeLearningFeatures(foe, fleeDestination);
             }
@@ -7241,22 +7195,9 @@ namespace CompanionsMod
             if (learnedFleeTurned)
                 GetDecisionLearning()?.NoteDecisionChanged(DecisionLearningDomain.Combat);
             if (fleeRoute != null)
-            {
-                GoToWithPreparedPath(fleeDestination, FleeSpeed, 2f, fleeRoute,
-                    allowWaterTraversal: allowWaterTraversal);
-                if (allowWaterTraversal)
-                    LogCd("health-retreat-mixed-route", 5f,
-                        "A* confirmó una ruta mixta para alejarme del hostil desde la elevación local; pasos="
-                        + fleeRoute.Count + "; destino=" + fleeDestination);
-            }
+                GoToWithPreparedPath(fleeDestination, FleeSpeed, 2f, fleeRoute);
             else
-            {
-                GoTo(fleeDestination, FleeSpeed, 2f, 4.0,
-                    allowWaterTraversal: allowWaterTraversal);
-                if (allowWaterTraversal)
-                    LogCd("health-retreat-mixed-route-retry", 5f,
-                        "no hubo ruta preparada; solicito al A* compartido una ruta mixta desde mi posición y elevación actuales");
-            }
+                GoTo(fleeDestination, FleeSpeed, 2f, 4.0);
             if (navigating)
                 SetCombatRetreatLearningPending(fleeFeatures);
             else
@@ -7293,11 +7234,26 @@ namespace CompanionsMod
             return false;
         }
 
+        bool ShouldUseHealingAtCurrentHealth(EntityBehaviorHealth hb)
+        {
+            if (hb == null || hb.MaxHealth <= 0f) return false;
+            float fraction = hb.Health / hb.MaxHealth;
+
+            // La retirada médica es anterior a la autocuración ordinaria: al cruzar
+            // el 45 %, primero debe reclamar HealthRetreat y ejecutar la huida.
+            // Una vez retirada, puede seguir recuperándose hasta el 80 % establecido.
+            if (!temporalStormSafetyActive && !retreating && fraction <= HealthRetreatStart)
+                return false;
+
+            return fraction < SurvivalNeedsStartFraction
+                || (!temporalStormSafetyActive && retreating && fraction < HealthRetreatResume);
+        }
+
         void TryHeal()
         {
             healedItemThisTick = false;
             var hb = entity.GetBehavior<EntityBehaviorHealth>();
-            if (hb == null) return;
+            if (hb == null || hb.MaxHealth <= 0f || !ShouldUseHealingAtCurrentHealth(hb)) return;
             if (hb.MaxHealth - hb.Health < 0.5f) return;
 
             InventoryGeneric inv = comp.GearInventory;
@@ -7310,7 +7266,7 @@ namespace CompanionsMod
             Entity woundedAllyForRescue = null;
             int rescueMedicineUnits = 0;
             float ownHealthFraction = hb.MaxHealth > 0f ? hb.Health / hb.MaxHealth : 1f;
-            if (hasHeal && comp?.IsHired == true && !retreating
+            if (hasHeal && comp?.IsHired == true && !temporalStormSafetyActive
                 && ownHealthFraction > HealthRetreatStart)
             {
                 woundedAllyForRescue = FindWoundedAllyNeedingRescue();
@@ -7344,7 +7300,7 @@ namespace CompanionsMod
                 if (amount <= 0) amount = 4f; // vendas/cataplasmas sin valor legible
 
                 bool claimedMedicalCare = false;
-                if (comp?.IsHired == true
+                if (comp?.IsHired == true && !temporalStormSafetyActive
                     && coordinatedTaskOwner != AutonomyIntent.HealthRetreat
                     && coordinatedTaskOwner != AutonomyIntent.Sleep)
                 {
@@ -7361,7 +7317,7 @@ namespace CompanionsMod
                 sl.MarkDirty();
                 if (isRescueMedicine) rescueMedicineUnits--;
                 PlayOnce("eat", 1.0f);
-                healCd = 2f; // sigue usando curaciones hasta llegar al 100 %
+                healCd = 2f; // reintenta solo mientras siga bajo el umbral aplicable (70 % o retirada hasta 80 %)
                 healedItemThisTick = true;
                 if (healthAwaitingMedicine)
                 {
@@ -7423,7 +7379,10 @@ namespace CompanionsMod
                 string code = sl.Itemstack.Collectible.Code.ToString();
                 sat = Math.Min(EntityBehaviorCompanion.MaxSaturation, sat + np.Satiety);
                 var hb = entity.GetBehavior<EntityBehaviorHealth>();
-                if (np.Health > 0 && hb != null) ApplyHeal(hb, np.Health);
+                // Algunos alimentos también restauran salud. Esa bonificación respeta
+                // el mismo umbral que los medicamentos y no debe saltarse HealthRetreat.
+                if (np.Health > 0 && hb != null && ShouldUseHealingAtCurrentHealth(hb))
+                    ApplyHeal(hb, np.Health);
                 sl.TakeOut(1);
                 sl.MarkDirty();
                 PlayOnce("eat", 1.2f);
@@ -7439,11 +7398,14 @@ namespace CompanionsMod
         /// </summary>
         bool TickEatingIfNeeded()
         {
-            float threshold = EntityBehaviorCompanion.MaxSaturation * 0.80f;
+            float threshold = EntityBehaviorCompanion.MaxSaturation * SurvivalNeedsStartFraction;
             if (!eating || satLocal < 0 || satLocal >= threshold || !HasFood()) return false;
 
-            if (job != Job.None) ResetJob();
-            else StopNav();
+            if (!SuspendSkinForPriorityInterruption("alimentación"))
+            {
+                if (job != Job.None) ResetJob();
+                else StopNav();
+            }
             SetHeld(null);
 
             if (eatCd <= 0f && !fighting && !fleeing)
@@ -7477,8 +7439,11 @@ namespace CompanionsMod
                 depSkipped.Clear();
             }
             if (deliveringToOwner) deliveringToOwner = false;
-            if (job != Job.None) ResetJob();
-            else StopNav();
+            if (!SuspendSkinForPriorityInterruption("emergencia por hambre"))
+            {
+                if (job != Job.None) ResetJob();
+                else StopNav();
+            }
 
             if (HasFood() && satLocal < HungerEmergencyResume)
             {
@@ -7504,6 +7469,20 @@ namespace CompanionsMod
 
         bool TickHealthRetreat()
         {
+            if (temporalStormSafetyActive)
+            {
+                if (retreating)
+                {
+                    CompleteSurvivalLearningObservation(DecisionLearningAction.SurvivalHealthRetreat,
+                        DecisionLearningOutcome.Interrupted);
+                    retreating = false;
+                    healthRetreatFor = null;
+                    healthRetreatStand = null;
+                    healthRetreatRetry = 0f;
+                    healthAwaitingMedicine = false;
+                }
+                return false;
+            }
             EntityBehaviorHealth hb = entity.GetBehavior<EntityBehaviorHealth>();
             if (hb == null || hb.MaxHealth <= 0) return false;
             float fraction = hb.Health / hb.MaxHealth;
@@ -7525,9 +7504,6 @@ namespace CompanionsMod
                 if (fleeing)
                     CompleteSurvivalLearningObservation(DecisionLearningAction.Flee,
                         DecisionLearningOutcome.Interrupted);
-                // La retirada médica interrumpe el combate como una transición real:
-                // cancelar también el tensado/animación del arco, no solo el flag fighting.
-                CancelBowDraw();
                 fighting = false;
                 fleeing = false;
                 fleeTimer = 0;
@@ -7544,8 +7520,14 @@ namespace CompanionsMod
                     depositing = false;
                     depSkipped.Clear();
                 }
-                if (job != Job.None) ResetJob();
-                else StopNav();
+                // La retirada médica suspende, pero no destruye, el desollado pendiente.
+                // El helper conserva el mismo cadáver/progreso y solo detiene movimiento
+                // y herramienta; el coordinador lo revalidará al terminar HealthRetreat.
+                if (!SuspendSkinForPriorityInterruption("retirada médica"))
+                {
+                    if (job != Job.None) ResetJob();
+                    else StopNav();
+                }
                 CompleteGuardInterest(false);
                 guardWaypoint = null;
                 guardWaypointInterest = null;
@@ -7555,10 +7537,7 @@ namespace CompanionsMod
                 healthRetreatStand = null;
                 healthRetreatRetry = 0;
                 healthAwaitingMedicine = !healedItemThisTick && !HasHealingItem();
-                Log("estoy herido (" + (fraction * 100f).ToString("0") + "%); interrumpo mi trabajo y "
-                    + (healthAwaitingMedicine
-                        ? "regreso a mi cama porque no tengo curaciones disponibles"
-                        : "busco una posición segura para consumir mis curaciones antes de ir a la cama"));
+                Log("estoy herido (" + (fraction * 100f).ToString("0") + "%); interrumpo mi trabajo y regreso a descansar");
                 if (healthAwaitingMedicine) Say("msg-hurt-stop-work", 90f);
             }
 
@@ -7567,21 +7546,9 @@ namespace CompanionsMod
             // observación; el resultado anterior ya quedó etiquetado por HandleStuck.
             BeginSurvivalLearningObservation(DecisionLearningAction.SurvivalHealthRetreat);
 
-            // Incluso durante una retirada médica, una amenaza cercana requiere
-            // escapar antes de esperar comida o intentar llegar al refugio.
-            Entity nearbyThreat = sapi.World.GetNearestEntity(entity.Pos.XYZ, 8f, 5f, e => IsHostile(e));
-            if (nearbyThreat != null)
-            {
-                RunAwayFrom(nearbyThreat);
-                return true;
-            }
-
-            if (hungerBlocked)
-            {
-                TickFoodBlocked();
-                return true;
-            }
-
+            // La disponibilidad de medicina se resuelve antes de mirar amenazas:
+            // si ya recuperó el umbral de salida, no debe seguir huyendo solo porque
+            // el enemigo permanezca en el radio de seguridad.
             if (healthAwaitingMedicine && fraction >= HealthRetreatResume && HasHealingItem())
             {
                 healthAwaitingMedicine = false;
@@ -7603,17 +7570,18 @@ namespace CompanionsMod
                 return false;
             }
 
-            // La retirada tiene dos etapas: primero escapar del alcance inmediato (ya
-            // comprobado arriba) y consumir toda la medicina propia disponible en un
-            // punto seguro. Solo cuando se agoten las curaciones se inicia el regreso
-            // a cama/hogar. La fase MedicalCare se ejecuta antes que HiredCritical y
-            // aprovecha esta pausa para aplicar una unidad cada vez según healCd.
-            if (HasHealingItem())
+            // Si aún no ha recuperado lo suficiente, sigue escapando de la amenaza.
+            // La curación se procesa en la fase global anterior sin cancelar esta ruta.
+            Entity nearbyThreat = sapi.World.GetNearestEntity(entity.Pos.XYZ, 8f, 5f, e => IsHostile(e));
+            if (nearbyThreat != null)
             {
-                if (navigating) StopNav();
-                HoldPosition();
-                LogCd("health-retreat-heal-before-bed", 6f,
-                    "tengo medicina disponible; permanezco en un punto seguro para terminar la autocuración antes de ir a mi cama");
+                RunAwayFrom(nearbyThreat);
+                return true;
+            }
+
+            if (hungerBlocked)
+            {
+                TickFoodBlocked();
                 return true;
             }
 
@@ -7710,13 +7678,13 @@ namespace CompanionsMod
             eatCd -= dt; starveCd -= dt;
             float max = EntityBehaviorCompanion.MaxSaturation;
 
-            // empieza a comer por debajo del 80 % y sigue hasta llenarse (no en pleno combate)
-            if (!eating && satLocal < max * 0.80f) eating = true;
-            if (eating && satLocal >= max * 0.80f) eating = false;
+            // El ciclo ordinario comienza por debajo del 70 % y se detiene al recuperarlo.
+            if (!eating && satLocal < max * SurvivalNeedsStartFraction) eating = true;
+            if (eating && satLocal >= max * SurvivalNeedsStartFraction) eating = false;
 
             // sin comida: cuanto más hambre, más insiste
             float hf = satLocal / max;
-            if (!hungerBlocked && hf < 0.80f && !HasFood())
+            if (!hungerBlocked && hf < SurvivalNeedsStartFraction && !HasFood())
             {
                 if (hf < 0.10f) Say("msg-hungry-3", 20);
                 else if (hf < 0.30f) Say("msg-hungry-2", 45);
@@ -8303,7 +8271,8 @@ namespace CompanionsMod
                         CompleteGuardInterest(false);
                         guardWaypoint = null;
                         guardWaypointPause = 0;
-                        ResetJob();
+                        if (!SuspendSkinForPriorityInterruption("viaje a descansar"))
+                            ResetJob();
                         SetHeld(null);
                         bedTrip = true;
                     }
@@ -8394,8 +8363,9 @@ namespace CompanionsMod
         // =====================================================================
         bool CanDeposit()
         {
-            return comp.StoragePos != null && depositBlockedUntil <= 0
-                && !storageNeedsAlternativeSearch;
+            // La posición asignada es el único destino permitido. Los cooldowns solo
+            // aplazan el reintento de ese mismo contenedor; no habilitan sustitutos.
+            return comp.StoragePos != null && depositBlockedUntil <= 0;
         }
 
 
@@ -8431,358 +8401,14 @@ namespace CompanionsMod
             return false;
         }
 
-        /// <summary>
-        /// Busca contenedores dentro de 40 bloques, independientemente del radio de tala/corte.
-        /// No asigna por proximidad: comprueba permisos, capacidad potencial y una ruta A*
-        /// hasta una cara cardinal que el NPC pueda ocupar e interactuar realmente.
-        /// </summary>
-        bool TrySelectNearbyStorageChest(bool forceDifferent, bool retainApproachRoute = true)
+        // El contenedor asignado es el único destino. Los rechazos se registran para
+        // diagnóstico y el cooldown depositBlockedUntil programa el siguiente intento;
+        // no se conserva una lista de candidatos ni se busca un sustituto por proximidad.
+        void RejectStoragePosition(BlockPos pos, string reason)
         {
-            BlockPos current = comp.StoragePos;
-            if (!forceDifferent && current != null) return false;
-            if (sapi?.World == null || entity?.Pos == null) return false;
-
-            long now = sapi.World.ElapsedMilliseconds;
-            EnsureStorageCandidateCache(now);
-            if (storageCandidateCache == null) return false;
-
-            IBlockAccessor ba = sapi.World.BlockAccessor;
-            Vec3d here = entity.Pos.XYZ;
-            int currentBlockY = (int)Math.Floor(here.Y);
-            const int maxRouteCandidates = 6;
-            const int maxFaceChecksPerCandidate = 12;
-            int checkedContainers = 0;
-            int checkedPositions = 0;
-            int rejectedAccess = 0;
-            int rejectedPermissions = 0;
-            bool selected = false;
-            (BlockPos pos, bool empty, bool locked, int fitStacks, double distanceSq, string blockCode, int slots) bestCandidate = default;
-            Vec3d bestStand = null;
-            List<PathStep> bestRoute = null;
-            double bestRouteCost = double.PositiveInfinity;
-
-            // El escaneo espacial costoso ya se realizó al construir la caché. Aquí solo
-            // avanzamos por candidatos físicos y volvemos a validar inventario/permisos.
-            // Se conservan hasta seis comprobaciones A* por selección como en 0.12.51.
-            while (storageCandidateCursor < storageCandidateCache.Count
-                && checkedContainers < maxRouteCandidates)
-            {
-                var candidate = storageCandidateCache[storageCandidateCursor++];
-                BlockPos pos = candidate.pos;
-                checkedPositions++;
-                if (pos == null || (current != null && current.Equals(pos))) continue;
-                var positionKey = (pos.X, pos.Y, pos.Z);
-                if (storageCandidateUsedThisScan.Contains(positionKey)
-                    || IsStorageTemporarilyRejected(pos, now)) continue;
-                double currentDx = (pos.X + 0.5) - here.X;
-                double currentDy = (pos.Y + 0.5) - here.Y;
-                double currentDz = (pos.Z + 0.5) - here.Z;
-                if (currentDx * currentDx + currentDy * currentDy + currentDz * currentDz
-                    > StorageSearchRadius * StorageSearchRadius
-                    || Math.Abs(pos.Y - currentBlockY) > StorageSearchVerticalRange)
-                    continue;
-
-                if (!(ba.GetBlockEntity(pos) is IBlockEntityContainer container)
-                    || container.Inventory == null)
-                    continue;
-
-                Block block = ba.GetBlock(pos);
-                if (block == null || block.Id == 0) continue;
-
-                if (!CanOwnerUseStorageClaim(pos, out _, out string permissionReason))
-                {
-                    rejectedPermissions++;
-                    LogCd("storage-candidate-permission-" + pos, 30f,
-                        "descarto el contenedor porque el propietario ya no tiene permiso de uso confirmado; pos="
-                        + pos + "; motivo=" + (permissionReason ?? "permiso denegado"));
-                    continue;
-                }
-
-                if (!ChestCanAcceptLoot(container.Inventory, out bool empty,
-                    out int fitStacks, allowLockedPreview: true))
-                    continue;
-
-                // El inventario puede haber cambiado desde el barrido: los campos que
-                // afectan a la prioridad se refrescan antes de decidir entre rutas.
-                var refreshed = (pos: pos, empty: empty, locked: container.Inventory.PutLocked,
-                    fitStacks: fitStacks, distanceSq: here.SquareDistanceTo(
-                        pos.X + 0.5, pos.Y + 0.5, pos.Z + 0.5),
-                    blockCode: block.Code?.ToString() ?? "bloque-desconocido",
-                    slots: container.Inventory.Count);
-
-                checkedContainers++;
-                Vec3d stand = FindAccessibleChestStand(pos, maxFaceChecksPerCandidate,
-                    out List<PathStep> confirmedRoute, out string accessReason);
-                if (stand == null || confirmedRoute == null)
-                {
-                    rejectedAccess++;
-                    RejectStoragePosition(pos,
-                        "no confirmé una cara accesible mediante A*: " + (accessReason ?? "sin ruta"));
-                    LogCd("storage-candidate-route-" + pos, 20f,
-                        "descarto el contenedor detectado porque no confirmé una cara accesible con A*; pos="
-                        + pos + "; bloque=" + refreshed.blockCode + "; motivo="
-                        + (accessReason ?? "sin ruta") + "; origen=" + entity.Pos.XYZ);
-                    continue;
-                }
-
-                double routeCost = ChestRouteCost(here, confirmedRoute);
-                bool better = !selected;
-                if (selected)
-                {
-                    if (refreshed.locked != bestCandidate.locked)
-                        better = !refreshed.locked;
-                    else if (refreshed.fitStacks != bestCandidate.fitStacks)
-                        better = refreshed.fitStacks > bestCandidate.fitStacks;
-                    else if (refreshed.empty != bestCandidate.empty)
-                        better = refreshed.empty;
-                    else if (routeCost < bestRouteCost - 0.01)
-                        better = true;
-                    else if (Math.Abs(routeCost - bestRouteCost) <= 0.01
-                        && refreshed.distanceSq < bestCandidate.distanceSq)
-                        better = true;
-                }
-
-                if (better)
-                {
-                    selected = true;
-                    bestCandidate = refreshed;
-                    bestStand = stand;
-                    bestRoute = confirmedRoute;
-                    bestRouteCost = routeCost;
-                }
-            }
-
-            if (!selected)
-            {
-                if (storageCandidateCursor >= storageCandidateCache.Count)
-                {
-                    // La lista se agotó. Esperamos 30 s antes de volver a hacer el barrido
-                    // volumétrico, sin perder la caché ni repetirlo cada tick.
-                    storageCandidateNextRescanMs = now + 30000;
-                    storageSearchTimer = Math.Max(storageSearchTimer, 30f);
-                }
-                else if (checkedContainers >= maxRouteCandidates)
-                {
-                    // Hay más candidatos físicos; avanzamos por el siguiente lote pronto,
-                    // manteniendo el coste de A* acotado por llamada.
-                    storageSearchTimer = storageSearchTimer > 0f
-                        ? Math.Min(storageSearchTimer, 2f) : 2f;
-                }
-
-                if (checkedPositions > 0 || rejectedPermissions > 0 || rejectedAccess > 0)
-                    LogCd("storage-no-accessible-candidate", 20f,
-                        "caché de almacenamiento: posiciones revisadas=" + checkedPositions
-                        + "; permisos rechazados=" + rejectedPermissions
-                        + "; rutas rechazadas=" + rejectedAccess
-                        + "; rutas probadas=" + checkedContainers
-                        + "; cursor=" + storageCandidateCursor + "/" + storageCandidateCache.Count
-                        + "; conservaré el botín y continuaré la búsqueda cuando corresponda");
-                return false;
-            }
-
-            // El cofre elegido queda marcado como usado durante esta generación de caché.
-            // Así la siguiente búsqueda puede volver al principio para recuperar las otras
-            // posiciones físicas del lote sin volver a seleccionar el destino anterior.
-            storageCandidateUsedThisScan.Add((bestCandidate.pos.X, bestCandidate.pos.Y, bestCandidate.pos.Z));
-            storageCandidateCursor = 0;
-
-            comp.SetStorage(bestCandidate.pos);
-            lastStorageFor = bestCandidate.pos.Copy();
-            rejectedStorageUntilMs.Remove((bestCandidate.pos.X, bestCandidate.pos.Y, bestCandidate.pos.Z));
-            if (plantWorkCompletionDepositPending) plantWorkCompletionNeedsDifferentChest = false;
-            autoDepositTimer = 0f;
-            depositBlockedUntil = 0;
-            depositFails = 0;
-            // Una ruta calculada durante una preselección puede quedar obsoleta mientras
-            // el NPC sigue trabajando. Solo conservarla si el depósito empieza ahora.
-            if (retainApproachRoute)
-            {
-                depositFor = bestCandidate.pos.Copy();
-                depositStand = bestStand;
-                depositApproachPath = bestRoute;
-                depositApproachOrigin = entity.Pos.XYZ.Clone();
-            }
-            else
-            {
-                depositFor = null;
-                depositStand = null;
-                depositApproachPath = null;
-                depositApproachOrigin = null;
-            }
-            depositStandFailStreak = 0;
-            storageNeedsAlternativeSearch = false;
-            storageSearchTimer = 0f;
-            depPhase = DepPhase.Approach;
-            Log("cofre " + (bestCandidate.empty ? "vacío" : "con espacio")
-                + " detectado y validado por ruta A*: " + bestCandidate.pos
-                + "; bloque=" + bestCandidate.blockCode
-                + "; ranuras=" + bestCandidate.slots
-                + "; pilasCompatibles=" + bestCandidate.fitStacks
-                + "; distancia=" + Math.Sqrt(bestCandidate.distanceSq).ToString("0.0")
-                + "; cara=" + ChestFaceName(bestCandidate.pos, bestStand) + " " + bestStand
-                + "; costeRuta=" + bestRouteCost.ToString("0.00")
-                + "; pasos=" + bestRoute.Count
-                + "; candidatosRuta=" + checkedContainers
-                + "; cursorCache=" + storageCandidateCursor + "/" + storageCandidateCache.Count
-                + "; cacheEdad=" + Math.Max(0, now - storageCandidateScanAtMs) + "ms"
-                + "; rutaConservada=" + retainApproachRoute
-                + "; PutLockedInicial=" + bestCandidate.locked);
-            return true;
-        }
-
-        void EnsureStorageCandidateCache(long now)
-        {
-            int dimension = entity.Pos.Dimension;
-            if (storageCandidateScanDimension != dimension)
-            {
-                rejectedStorageUntilMs.Clear();
-                storageCandidateUsedThisScan.Clear();
-                storageCandidateCache = null;
-                storageCandidateScanOrigin = null;
-                storageCandidateCursor = 0;
-                storageCandidateScanDimension = dimension;
-            }
-
-            PruneRejectedStorage(now);
-            bool moved = storageCandidateScanOrigin != null
-                && (HorizontalDistanceSquared(entity.Pos.XYZ, storageCandidateScanOrigin) > 625.0
-                    || Math.Abs((int)Math.Floor(entity.Pos.Y) - storageCandidateScanOrigin.Y) > StorageSearchVerticalRange);
-            if (moved)
-            {
-                // Un fallo de ruta depende del punto de partida. Tras desplazar al NPC
-                // más allá de la ventana cacheada, volvemos a probar las mismas posiciones
-                // desde la nueva ubicación en vez de arrastrar rechazos del recorrido viejo.
-                List<(int x, int y, int z)> routeRejects = null;
-                foreach (var entry in rejectedStorageUntilMs)
-                {
-                    if (!entry.Value.routeDependent) continue;
-                    if (routeRejects == null) routeRejects = new List<(int x, int y, int z)>();
-                    routeRejects.Add(entry.Key);
-                }
-                if (routeRejects != null)
-                    foreach (var key in routeRejects) rejectedStorageUntilMs.Remove(key);
-            }
-            bool expired = storageCandidateScanAtMs <= 0 || now - storageCandidateScanAtMs >= 60000;
-            bool exhaustedAndReady = storageCandidateCache != null
-                && storageCandidateCursor >= storageCandidateCache.Count
-                && now >= storageCandidateNextRescanMs;
-            bool needScan = storageCandidateCache == null || storageCandidateScanOrigin == null
-                || moved || expired || exhaustedAndReady;
-            if (needScan) BuildNearbyStorageCandidates(now);
-        }
-
-        void BuildNearbyStorageCandidates(long now)
-        {
-            IBlockAccessor ba = sapi.World.BlockAccessor;
-            BlockPos origin = entity.Pos.AsBlockPos;
-            Vec3d here = entity.Pos.XYZ;
-            BlockPos probe = origin.Copy();
-            var candidates = new List<(BlockPos pos, bool empty, bool locked, int fitStacks, double distanceSq, string blockCode, int slots)>();
-            int permissionRejected = 0;
-
-            PruneRejectedStorage(now);
-            for (int dx = -StorageSearchRadius; dx <= StorageSearchRadius; dx++)
-            for (int dz = -StorageSearchRadius; dz <= StorageSearchRadius; dz++)
-            {
-                int horizontalSq = dx * dx + dz * dz;
-                if (horizontalSq > StorageSearchRadius * StorageSearchRadius) continue;
-                for (int dy = -StorageSearchVerticalRange; dy <= StorageSearchVerticalRange; dy++)
-                {
-                    if (horizontalSq + dy * dy > StorageSearchRadius * StorageSearchRadius) continue;
-                    BlockPos pos = probe;
-                    pos.Set(origin.X + dx, origin.Y + dy, origin.Z + dz);
-                    if (IsStorageTemporarilyRejected(pos, now)) continue;
-                    if (!(ba.GetBlockEntity(pos) is IBlockEntityContainer container)
-                        || container.Inventory == null) continue;
-                    Block block = ba.GetBlock(pos);
-                    if (block == null || block.Id == 0) continue;
-                    if (!CanOwnerUseStorageClaim(pos, out _, out string permissionReason))
-                    {
-                        permissionRejected++;
-                        LogCd("storage-candidate-permission-" + pos, 30f,
-                            "descarto el contenedor porque el propietario no tiene permiso de uso confirmado; pos="
-                            + pos + "; motivo=" + (permissionReason ?? "permiso denegado"));
-                        continue;
-                    }
-                    if (!ChestCanAcceptLoot(container.Inventory, out bool empty,
-                        out int fitStacks, allowLockedPreview: true)) continue;
-                    double distanceSq = here.SquareDistanceTo(pos.X + 0.5, pos.Y + 0.5, pos.Z + 0.5);
-                    candidates.Add((pos.Copy(), empty, container.Inventory.PutLocked, fitStacks,
-                        distanceSq, block.Code?.ToString() ?? "bloque-desconocido", container.Inventory.Count));
-                }
-            }
-
-            // Primero los inventarios con más capacidad potencial y no bloqueados; después
-            // los vacíos y la distancia. No se agrupan por referencia de inventario: cada
-            // bloque conserva su posición física y puede ofrecer una cara de acceso distinta.
-            candidates.Sort((a, b) =>
-            {
-                if (a.locked != b.locked) return a.locked ? 1 : -1;
-                if (a.fitStacks != b.fitStacks) return b.fitStacks.CompareTo(a.fitStacks);
-                if (a.empty != b.empty) return a.empty ? -1 : 1;
-                return a.distanceSq.CompareTo(b.distanceSq);
-            });
-
-            storageCandidateCache = candidates;
-            storageCandidateCursor = 0;
-            storageCandidateUsedThisScan.Clear();
-            storageCandidateScanOrigin = origin.Copy();
-            storageCandidateScanAtMs = now;
-            storageCandidateNextRescanMs = now + 30000;
-            storageCandidateScanDimension = entity.Pos.Dimension;
-            LogCd("storage-cache-built", 30f,
-                "actualicé la caché de almacenamiento: candidatos=" + candidates.Count
-                + "; permisos rechazados=" + permissionRejected
-                + "; origen=" + origin
-                + "; radio=" + StorageSearchRadius
-                + "; vertical=±" + StorageSearchVerticalRange
-                + "; próxima exploración completa en 30 s si se agota (60 s por caducidad, o al moverse más de 25 bloques)");
-        }
-
-        // Los fallos de ruta se pueden volver a evaluar tras mover al NPC; los rechazos
-        // de permiso/capacidad conservan su cooldown aunque cambie el punto de partida.
-        void RejectStoragePosition(BlockPos pos, string reason, bool routeDependent = true)
-        {
-            if (pos == null || sapi?.World == null) return;
-            long now = sapi.World.ElapsedMilliseconds;
-            rejectedStorageUntilMs[(pos.X, pos.Y, pos.Z)] = (now + 120000, routeDependent);
-            BlockPos assigned = comp?.StoragePos;
-            if (assigned != null && assigned.Equals(pos))
-                storageNeedsAlternativeSearch = true;
+            if (pos == null) return;
             LogCd("storage-reject-" + pos.X + "-" + pos.Y + "-" + pos.Z, 20f,
-                "pospongo el cofre " + pos + " durante 120 s: " + (reason ?? "acceso no válido"));
-        }
-
-        bool IsStorageTemporarilyRejected(BlockPos pos, long now)
-        {
-            if (pos == null) return false;
-            var key = (pos.X, pos.Y, pos.Z);
-            if (!rejectedStorageUntilMs.TryGetValue(key, out var rejection)) return false;
-            if (rejection.untilMs > now) return true;
-            rejectedStorageUntilMs.Remove(key);
-            return false;
-        }
-
-        void PruneRejectedStorage(long now)
-        {
-            if (rejectedStorageUntilMs.Count == 0) return;
-            List<(int x, int y, int z)> expired = null;
-            foreach (var entry in rejectedStorageUntilMs)
-            {
-                if (entry.Value.untilMs > now) continue;
-                if (expired == null) expired = new List<(int x, int y, int z)>();
-                expired.Add(entry.Key);
-            }
-            if (expired == null) return;
-            foreach (var key in expired) rejectedStorageUntilMs.Remove(key);
-        }
-
-        static double HorizontalDistanceSquared(Vec3d point, BlockPos block)
-        {
-            if (point == null || block == null) return double.MaxValue;
-            double dx = point.X - (block.X + 0.5);
-            double dz = point.Z - (block.Z + 0.5);
-            return dx * dx + dz * dz;
+                "se aplazó el intento del único cofre asignado " + pos + ": " + (reason ?? "acceso no válido"));
         }
 
         bool ChestCanAcceptLoot(IInventory chestInv, out bool empty, bool allowLockedPreview = false)
@@ -8987,6 +8613,12 @@ namespace CompanionsMod
                 container = null;
                 return false;
             }
+            if (CompanionGear.IsGroundStorage(container))
+            {
+                reason = "el almacenamiento en el suelo no es compatible";
+                container = null;
+                return false;
+            }
             if (!CanOwnerUseStorageClaim(chest, out _, out reason))
             {
                 container = null;
@@ -9178,7 +8810,6 @@ namespace CompanionsMod
                 // Si dos caras son casi igual de accesibles, preferir el trayecto
                 // sencillo; el salto sigue siendo válido si ahorra una distancia real.
                 if (step.Kind == StepKind.Leap) cost += 0.45 + 0.15 * step.LeapGapCells;
-                else if (step.Kind == StepKind.WaterLeap) cost += 0.35;
                 else if (step.Kind == StepKind.Door) cost += 0.15;
                 else if (step.Kind == StepKind.ClimbUp || step.Kind == StepKind.ClimbDown) cost += 0.10;
                 previous = step.Target;
@@ -9257,15 +8888,12 @@ namespace CompanionsMod
                 if (storageReason == "el chunk del cofre todavía no está cargado"
                     || storageReason == "el cofre está en otra dimensión")
                 {
-                    // No insistir cada cinco segundos en una posición que no podemos
-                    // observar. Conservamos las coordenadas asignadas como respaldo,
-                    // pero bloqueamos el depósito en ellas mientras buscamos otra opción.
-                    storageNeedsAlternativeSearch = true;
-                    depositBlockedUntil = 0f;
-                    storageSearchTimer = 0f;
+                    // No insistir cada tick en un chunk que todavía no está cargado.
+                    // Conservamos la asignación y reintentamos exactamente ese contenedor.
+                    depositBlockedUntil = Math.Max(depositBlockedUntil, 15f);
                     depositing = false;
                     LogCd("deposit-storage-unobserved", 15f,
-                        "no puedo observar el cofre asignado; conservaré su posición como respaldo y buscaré otro contenedor cargado: "
+                        "no puedo observar el cofre asignado; conservo su posición y reintentaré ese mismo destino: "
                         + chest + "; motivo=" + storageReason);
                     return;
                 }
@@ -9285,16 +8913,11 @@ namespace CompanionsMod
                 Log("el contenedor asignado dejó de ser válido; posición=" + chest + "; motivo=" + storageReason);
                 comp.ClearStorage();
                 lastStorageFor = null;
-                storageNeedsAlternativeSearch = false;
                 depositing = false;
                 depositBlockedUntil = 0f;
-                if (TrySelectNearbyStorageChest(false))
-                {
-                    depositing = true;
-                    return;
-                }
                 depositBlockedUntil = 15f;
-                Say("msg-no-storage-chest-nearby", 120);
+                Say(storageReason == "el almacenamiento en el suelo no es compatible"
+                    ? "msg-storage-ground-unsupported" : "msg-storage-assign-required", 120);
                 return;
             }
 
@@ -9326,8 +8949,7 @@ namespace CompanionsMod
                     depositStand = FindAccessibleChestStand(chest, 12,
                         out depositApproachPath, out string standAccessReason);
                     depositApproachOrigin = depositApproachPath != null ? entity.Pos.XYZ.Clone() : null;
-                    if (depositStand != null) depositStandFailStreak = 0;
-                    else LogCd("deposit-stand-rejected", 10f,
+                    if (depositStand == null) LogCd("deposit-stand-rejected", 10f,
                         "el contenedor está detectado, pero no hay una cara con ruta A* exacta; cofre="
                         + chest + "; motivo=" + (standAccessReason ?? "sin motivo"));
 
@@ -9349,17 +8971,10 @@ namespace CompanionsMod
                     RejectStoragePosition(chest,
                         "no encontré una cara con ruta A* confirmada junto al contenedor");
                     LogCd("deposit-stand", 20f,
-                        "no encuentro una cara adyacente con ruta confirmada; probaré otro contenedor");
-                    depositStandFailStreak++;
-                    if (depositStandFailStreak <= 2 && TrySelectNearbyStorageChest(true))
-                    {
-                        depositing = true;
-                        return;
-                    }
-                    depositStandFailStreak = 0;
+                        "no encuentro una cara adyacente con ruta confirmada para el cofre asignado; conservaré el botín y reintentaré ese mismo destino");
                     depositBlockedUntil = 45f;
                     autoDepositTimer = 0f;
-                    if (plantWorkCompletionDepositPending) plantWorkCompletionNeedsDifferentChest = true;
+                    plantWorkCompletionNeedsDifferentChest = false;
                     depositing = false;
                     Say("msg-chest-unreachable", 120);
                     return;
@@ -9394,15 +9009,11 @@ namespace CompanionsMod
                                 + (retryReason ?? "sin motivo"));
                             depositFor = null;
                             LogCd("deposit-replan-no-face", 10f,
-                                "la ruta anterior no terminó en la cara del contenedor y no pude validar otra; motivo="
-                                + (retryReason ?? "sin motivo") + "; probaré otro candidato físico");
-                            if (TrySelectNearbyStorageChest(true))
-                            {
-                                depositing = true;
-                                return;
-                            }
+                                "la ruta anterior no terminó en la cara del contenedor y no pude validar otra para el cofre asignado; motivo="
+                                + (retryReason ?? "sin motivo") + "; conservaré el botín y reintentaré ese mismo destino");
                             depositBlockedUntil = Math.Max(depositBlockedUntil, 20f);
                             depositing = false;
+                            Say("msg-chest-unreachable", 120);
                             return;
                         }
                         if (IsAtChestInteractionFace(chest, depositStand))
@@ -9456,19 +9067,14 @@ namespace CompanionsMod
                     depositApproachPath = null;
                     depositApproachOrigin = null;
                     RejectStoragePosition(chest,
-                        "el acceso real fue rechazado al llegar: " + (accessReason ?? "acceso denegado"),
-                        routeDependent: false);
+                        "el acceso real fue rechazado al llegar: " + (accessReason ?? "acceso denegado"));
                     LogCd("deposit-final-access-rejected", 10f,
                         "la cara parecía válida durante la planificación, pero el acceso real fue rechazado al llegar; "
                         + "motivo=" + (accessReason ?? "acceso denegado")
                         + "; posición=" + entity.Pos.XYZ + "; cofre=" + chest);
-                    if (TrySelectNearbyStorageChest(true))
-                    {
-                        depositing = true;
-                        return;
-                    }
                     depositBlockedUntil = Math.Max(depositBlockedUntil, 20f);
                     depositing = false;
+                    Say("msg-chest-unreachable", 120);
                     return;
                 }
                 PlayOnce("placeblock", 0.9f);
@@ -9477,7 +9083,8 @@ namespace CompanionsMod
                 // La capacidad y los permisos se revisan otra vez después de abrir el
                 // inventario (algunos contenedores actualizan PutLocked/retrieveOnly al
                 // recibir Open). No iniciar una fase de transferencia si ningún objeto
-                // puede entrar: buscar otro contenedor y conservar toda la carga.
+                // puede entrar: conservar toda la carga y dejar que el dueño libere o
+                // reasigne explícitamente el almacenamiento.
                 bool ownerCanModify = CanOwnerModifyStorageContainer(
                     assignedContainer.Inventory, out string modifyReason);
                 bool inventoryCanAccept = ownerCanModify
@@ -9493,23 +9100,18 @@ namespace CompanionsMod
                     depositApproachOrigin = null;
                     IPlayer storageOwner = sapi.World.PlayerByUid(comp.OwnerUid);
                     RejectStoragePosition(chest,
-                        "el inventario no aceptó los objetos después de abrir y volver a comprobar permisos/capacidad",
-                        routeDependent: false);
+                        "el inventario no aceptó los objetos después de abrir y volver a comprobar permisos/capacidad");
                     LogCd("deposit-container-rejects-loot", 10f,
-                        "el contenedor está físicamente accesible, pero no superó la validación final después de abrirlo; "
+                        "el cofre asignado está físicamente accesible, pero no superó la validación final después de abrirlo; "
                         + "motivo=" + (modifyReason ?? "ningún slot acepta los objetos actuales")
                         + "; PutLocked=" + assignedContainer.Inventory.PutLocked
                         + "; TakeLocked=" + assignedContainer.Inventory.TakeLocked
                         + "; slots=" + assignedContainer.Inventory.Count
                         + "; propietarioConectado=" + (storageOwner != null)
                         + "; bloque=" + (sapi.World.BlockAccessor.GetBlock(chest)?.Code?.ToString() ?? "desconocido"));
-                    if (TrySelectNearbyStorageChest(true))
-                    {
-                        depositing = true;
-                        return;
-                    }
                     depositBlockedUntil = Math.Max(depositBlockedUntil, 20f);
                     depositing = false;
+                    Say("msg-storage-full", 120);
                     return;
                 }
 
@@ -9583,20 +9185,15 @@ namespace CompanionsMod
             }
             if (remainingLoot > 0)
             {
-                // Si el contenedor no admite alguno de los objetos o se llenó, busca
-                // otro contenedor. Los objetos nunca se eliminan ni se dejan en el suelo.
-                if (TrySelectNearbyStorageChest(true))
-                {
-                    depositing = true;
-                    autoDepositTimer = 0f;
-                    return;
-                }
+                // Política estricta: no transferir el sobrante a cofres cercanos no
+                // asignados. Se conserva en la mochila hasta vaciar/asignar el cofre.
                 scanTimer = 10f;
                 depositBlockedUntil = Math.Max(depositBlockedUntil, 20f);
                 autoDepositTimer = 0f;
-                if (plantWorkCompletionDepositPending) plantWorkCompletionNeedsDifferentChest = true;
+                plantWorkCompletionNeedsDifferentChest = false;
+                Say("msg-storage-full", 120);
                 LogCd("deposit-leftovers", 20f,
-                    "no encontré otro contenedor que acepte los objetos restantes; los conservo y volveré a buscar uno diferente");
+                    "el cofre asignado no admite el botín restante; conservo esos objetos y reintentaré únicamente ese cofre");
             }
         }
 
@@ -9923,7 +9520,12 @@ namespace CompanionsMod
             // Si una ruta imprevista saca al guardián de la esfera, no conserva
             // una excursión vertical abierta que pueda intentar continuar fuera de zona.
             if (guardExploreActive && !guardVisitResumePatrol) ResetGuardExploration(false);
-            if (job == Job.Skin) { ResetJob(); SetHeld(null); }
+            if (job == Job.Skin
+                && !SuspendSkinForPriorityInterruption("regreso al puesto del Guardia"))
+            {
+                ResetJob();
+                SetHeld(null);
+            }
             CompleteGuardInterest(false);
             guardWaypoint = null;
             guardWaypointPause = 0;
@@ -9935,8 +9537,7 @@ namespace CompanionsMod
             Vec3d returnSpot = FindGuardAnchorStand(center, 3, Math.Min(60, comp.GuardianRadius));
             if (returnSpot != null)
             {
-                GoTo(returnSpot, RunSpeed, 1.0f, 1.5,
-                    allowWaterTraversal: GuardExplorationNeedsWaterTraversal());
+                GoTo(returnSpot, RunSpeed, 1.0f, 1.5);
                 guardReturnRetry = 2.0f;
                 LogCd("guardreturn", 20f, "salí del radio de guardia; regreso al hogar usando la navegación del terreno");
                 return true;
@@ -10495,9 +10096,7 @@ namespace CompanionsMod
             foreach (var candidate in candidates)
             {
                 blockedCells.Clear();
-                if (FindPath(me, candidate.stand, 0.8, MaxExpand, null,
-                    allowWaterTraversal: GuardExplorationNeedsWaterTraversal()) != null)
-                    return candidate.stand;
+                if (FindPath(me, candidate.stand, 0.8) != null) return candidate.stand;
                 if (++tested >= 8) break;
             }
             return null;
@@ -10641,19 +10240,36 @@ namespace CompanionsMod
         // =====================================================================
         // Mochila (12 ranuras + las de la mochila extra)
         // =====================================================================
-        int FreeStorageSlots()
+        double FreeStorageSlots()
         {
             InventoryGeneric bag = comp.GearInventory;
-            int cap = CompanionGear.StorageCapacity(bag), n = 0;
+            int cap = CompanionGear.StorageCapacity(bag);
+            double availableSlotEquivalents = 0d;
             for (int i = 0; i < cap; i++)
-                if (bag[CompanionGear.StorageStart + i].Itemstack == null) n++;
-            return n;
+            {
+                ItemSlot slot = bag[CompanionGear.StorageStart + i];
+                ItemStack stack = slot.Itemstack;
+                if (stack == null)
+                {
+                    // Una ranura vacía equivale a una pila completa disponible.
+                    if (slot.GetRemainingSlotSpace(null) > 0) availableSlotEquivalents += 1d;
+                    continue;
+                }
+
+                if (stack.Collectible == null) continue;
+                int effectiveStackLimit = Math.Min(slot.MaxSlotStackSize, stack.Collectible.MaxStackSize);
+                if (effectiveStackLimit <= 0) continue;
+                int stackRoom = Math.Max(0, effectiveStackLimit - stack.StackSize);
+                int room = Math.Min(slot.GetRemainingSlotSpace(stack), stackRoom);
+                if (room > 0) availableSlotEquivalents += (double)room / effectiveStackLimit;
+            }
+            return availableSlotEquivalents;
         }
 
         /// <summary>Guarda en la mochila (fusiona con pilas iguales) y devuelve lo que NO cupo.</summary>
         int AddToBag(ItemStack stack)
         {
-            if (stack == null || stack.StackSize <= 0) return 0;
+            if (stack == null || stack.StackSize <= 0 || stack.Collectible == null) return 0;
             InventoryGeneric bag = comp.GearInventory;
             int cap = CompanionGear.StorageCapacity(bag);
             ItemStack rest = stack.Clone();
@@ -10661,8 +10277,10 @@ namespace CompanionsMod
             for (int i = 0; i < cap && rest.StackSize > 0; i++)
             {
                 ItemSlot slot = bag[CompanionGear.StorageStart + i];
-                if (slot.Itemstack == null || !slot.Itemstack.Equals(sapi.World, rest, GlobalConstants.IgnoredStackAttributes)) continue;
-                int room = slot.Itemstack.Collectible.MaxStackSize - slot.Itemstack.StackSize;
+                if (slot.Itemstack?.Collectible == null
+                    || !slot.Itemstack.Equals(sapi.World, rest, GlobalConstants.IgnoredStackAttributes)) continue;
+                int itemStackRoom = Math.Max(0, slot.Itemstack.Collectible.MaxStackSize - slot.Itemstack.StackSize);
+                int room = Math.Min(slot.GetRemainingSlotSpace(rest), itemStackRoom);
                 int n = Math.Min(room, rest.StackSize);
                 if (n <= 0) continue;
                 slot.Itemstack.StackSize += n;
@@ -10673,7 +10291,9 @@ namespace CompanionsMod
             {
                 ItemSlot slot = bag[CompanionGear.StorageStart + i];
                 if (slot.Itemstack != null) continue;
-                int n = Math.Min(rest.Collectible.MaxStackSize, rest.StackSize);
+                int room = Math.Min(slot.GetRemainingSlotSpace(rest), rest.Collectible?.MaxStackSize ?? 0);
+                int n = Math.Min(room, rest.StackSize);
+                if (n <= 0) continue;
                 slot.Itemstack = rest.Clone();
                 slot.Itemstack.StackSize = n;
                 rest.StackSize -= n;
@@ -11062,6 +10682,27 @@ namespace CompanionsMod
             }
         }
 
+        // Los objetos de las manos solo se reenviaban a los clientes cuando cambiaban. Si el cliente
+        // perdía esa actualización (entidad que sale y vuelve a entrar en su rango, carga de chunk,
+        // paquete tardío) la herramienta o el arma seguía en la mano del servidor pero dejaba de
+        // dibujarse hasta el siguiente cambio. Un reenvío periódico, sin tocar el contenido, lo repara.
+        const float HeldItemResyncSeconds = 4f;
+        float heldItemResyncTimer = HeldItemResyncSeconds;
+
+        void TickHeldItemResync(float dt)
+        {
+            heldItemResyncTimer -= dt;
+            if (heldItemResyncTimer > 0f) return;
+            heldItemResyncTimer = HeldItemResyncSeconds;
+
+            EntityAgent agent = entity as EntityAgent;
+            if (agent == null || comp?.IsHired != true) return;
+            ItemSlot right = agent.RightHandItemSlot;
+            ItemSlot left = agent.LeftHandItemSlot;
+            if (right?.Itemstack != null) right.MarkDirty();
+            if (left?.Itemstack != null && !ReferenceEquals(left, right)) left.MarkDirty();
+        }
+
         bool PutHand(ItemSlot hand, ItemStack stack)
         {
             if (hand == null) return false;
@@ -11253,6 +10894,41 @@ namespace CompanionsMod
 
         void HandleStuck()
         {
+            // La retirada táctica del Guardia mantiene fighting=false, por lo que no
+            // entra en las ramas normales de recuperación de combate/huida. Si su ruta
+            // falla, liberar ese estado y volver temporalmente a defensa: mantener
+            // Combat como propietario mientras RunAwayFrom repite el mismo destino
+            // produciría una espera sin movimiento ni salida.
+            if (guardThreatRetreating && guardThreatEntityId != 0L)
+            {
+                long failedThreatId = guardThreatEntityId;
+                Entity failedThreat = sapi?.World?.GetEntityById(failedThreatId);
+                guardThreatRetreatUnavailableEntityId = failedThreatId;
+                guardThreatRetreatUnavailableUntilMs = (sapi?.World?.ElapsedMilliseconds ?? 0L) + 6000L;
+                guardThreatRetreating = false;
+                guardThreatEntityId = 0L;
+                StopNav();
+                if (failedThreat != null && failedThreat.Alive && IsHostile(failedThreat)
+                    && HasUsableCombatKit())
+                {
+                    fighting = true;
+                    LogCd("guard-retreat-route-failed-" + failedThreatId, 6f,
+                        "A* no pudo ejecutar la retirada táctica; dejo de insistir en esa ruta y mantengo defensa temporal contra la amenaza para evitar un bloqueo");
+                }
+                else
+                {
+                    fighting = false;
+                    damageResponseCombatActive = false;
+                    TraceCombatTargetLost("falló la retirada táctica y la amenaza dejó de ser válida");
+                    if (comp?.IsHired == true && coordinatedTaskOwner == AutonomyIntent.Combat)
+                        TaskCoordinatorComplete(AutonomyIntent.Combat, "la retirada falló y ya no queda una amenaza válida");
+                    CompleteDamageResponseLearningIfClear();
+                    LogCd("guard-retreat-no-threat-" + failedThreatId, 8f,
+                        "la retirada falló y la amenaza ya no es válida; libero el estado táctico");
+                }
+                return;
+            }
+
             // Fallo de una ruta A* iniciada específicamente por Recovery: registrar
             // el fallo real y dejar que el motor vuelva a buscar una ruta alternativa.
             if (preservationRouteActive && preservationExitTarget != null
@@ -11334,19 +11010,26 @@ namespace CompanionsMod
             }
 
             long until = sapi.World.ElapsedMilliseconds + 180000;
-            if (job == Job.Chop)
+            bool preserveSuspendedSkin = job == Job.Skin
+                && (skinSuspendedByPriority || skinSuspendedForStorage)
+                && !skinPriorityTaskResumed && skinTarget != null && IsLootableCorpse(skinTarget);
+            if (retreating)
             {
-                foreach (BlockPos p in logs) bad[p] = until;
-            }
-            else if (job == Job.Skin && skinTarget != null) RegisterCorpseAccessFailure(skinTarget);
-            else if (retreating)
-            {
+                // Si HealthRetreat falla mientras CorpseSalvage está suspendido, el
+                // fallo pertenece a la ruta médica, no al acceso al cadáver. Mantener
+                // el objetivo y progreso; el siguiente tick elegirá otro acceso seguro.
                 CompleteSurvivalLearningObservation(DecisionLearningAction.SurvivalHealthRetreat,
                     DecisionLearningOutcome.ExecutionFailure, 0.65f);
                 healthRetreatStand = null;
                 healthRetreatRetry = 4f;
                 LogCd("health-route", 30f, "no pude llegar al refugio; buscaré otro acceso seguro");
             }
+            else if (job == Job.Chop)
+            {
+                foreach (BlockPos p in logs) bad[p] = until;
+            }
+            else if (job == Job.Skin && !preserveSuspendedSkin && skinTarget != null)
+                RegisterCorpseAccessFailure(skinTarget);
             else if (comp.Role == CompanionRole.Guardian && guardExploreActive && guardExploreReturning)
             {
                 RegisterGuardExplorationReturnFailure();
@@ -11380,18 +11063,12 @@ namespace CompanionsMod
                 {
                     RejectStoragePosition(comp.StoragePos,
                         "se agotaron dos intentos de navegación hasta el cofre asignado");
-                    Log("no llego al cofre asignado; busco otro cofre cercano");
-                    if (TrySelectNearbyStorageChest(true))
-                    {
-                        depositing = true;
-                        depositFails = 0;
-                        return;
-                    }
+                    Log("no llego al cofre asignado; conservo su asignación y no buscaré cofres no asignados");
                     depositBlockedUntil = 90f;
                     autoDepositTimer = 0f; // marca el reintento; la capacidad se revalida antes de iniciar
                     depositing = false;
                     depositFails = 0;
-                    Say("msg-chest-unreachable", 120);
+                    Say(comp.StoragePos == null ? "msg-storage-assign-required" : "msg-chest-unreachable", 120);
                 }
             }
             else if (bedTrip)
@@ -11404,7 +11081,25 @@ namespace CompanionsMod
             }
 
             bedTrip = false;
-            ResetJob();
+            if (preserveSuspendedSkin)
+            {
+                // El destino cuya ruta falló era una prioridad temporal (retirada,
+                // descanso, regreso o depósito), no el cadáver. Detener ese traverser
+                // y conservar la tarea suspendida para que el coordinador la revalide.
+                SetHeld(null);
+                StopNav();
+                if (guardReturning)
+                {
+                    guardReturning = false;
+                    guardReturnRetry = 5f;
+                }
+                LogCd("skin-preserved-after-priority-nav-failure-" + skinTarget.EntityId, 8f,
+                    "falló una ruta de prioridad o logística; conservo el mismo cadáver y el progreso de desollado; no lo marco inaccesible");
+            }
+            else
+            {
+                ResetJob();
+            }
         }
 
         bool ShouldPreserveGuardCombatClimbTransition()
@@ -11451,8 +11146,6 @@ namespace CompanionsMod
             }
             if (!navigating)
             {
-                navAllowWaterTraversal = false;
-                ClearCombatNavigationOwnership();
                 // Puede quedar una ruta de aprendizaje pendiente aunque el traverser
                 // ya haya detenido el movimiento por otra transición del worker.
                 DiscardNavigationLearningRoute(DecisionLearningOutcome.Interrupted);
@@ -11465,12 +11158,9 @@ namespace CompanionsMod
                     "no cancelo la escalera a mitad de transición; terminaré la salida antes de detener o cambiar la ruta");
                 return;
             }
-            ClearCombatNavigationOwnership();
             ClearCombatRetreatLearningPending();
             tai.PathTraverser.Stop();
             navigating = false;
-            navAllowWaterTraversal = false;
-            waterAscendPulseCooldown = 0f;
             ClearPathState();
             StopWalkAnim();
         }
@@ -11494,6 +11184,8 @@ namespace CompanionsMod
             skinSwing = 0;
             skinDuration = 0;
             skinSuspendedForStorage = false;
+            skinSuspendedByPriority = false;
+            skinPriorityTaskResumed = false;
         }
 
         void ResetJob()
@@ -11509,6 +11201,10 @@ namespace CompanionsMod
             // Antes de descartar el estado táctico, guardar como no ejecutadas/interrumpidas
             // las decisiones pendientes. No usar el reinicio como una etiqueta de fallo.
             DiscardPendingDecisionLearning();
+            // ResetAll representa un cambio de sesión/estado completo (KO, pasajero,
+            // contrato o limpieza). No arrastrar una racha de flechas ni un compromiso
+            // a melee a través de ese límite; el modelo persistente conserva su aprendizaje.
+            ResetCombatSupervisorState();
             ReleaseRescueClaim();
             ResetPlantWorkCompletionState();
             ClearGrassWorkReturnAfterFlee();
@@ -11542,7 +11238,6 @@ namespace CompanionsMod
             guardVisitTimer = -1f;
             guardThreatRetreating = false;
             guardThreatEntityId = 0;
-            bowMeleeFallbackTargetEntityId = 0;
             SetHeld(null);
             RestoreTemporaryCombatShield();
             SetOffhand(null);

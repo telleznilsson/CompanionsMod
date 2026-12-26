@@ -184,7 +184,8 @@ namespace CompanionsMod
 
             // Los recuerdos personales se mencionan solo después de una espera real
             // desde el acontecimiento y con un enfriamiento largo entre recuerdos.
-            // La red elige entre temas disponibles; el texto procede de pools traducidas.
+            // La red elige el episodio; una composición localizada puede expresarlo con
+            // variantes, mientras las frases base y el pool de lore permanecen intactos.
             if (personalMemoryDialogueTimer <= 0f)
             {
                 if (TrySendPersonalMemoryDialogue(owner))
@@ -307,14 +308,18 @@ namespace CompanionsMod
             if (!TryChoosePersonalMemory(owner, out CompanionPersonalMemoryEntry memory,
                 out DecisionLearningAction action, out _, out double ageDays)) return false;
 
-            string prefix;
+            string basePrefix = null;
             switch (memory.Type)
             {
                 case CompanionPersonalMemoryType.KnockoutRecovered:
-                    prefix = "dialogue-memory-near-death-";
+                    basePrefix = "dialogue-memory-near-death-";
                     break;
                 case CompanionPersonalMemoryType.TemporalStormSurvived:
-                    prefix = "dialogue-memory-temporal-storm-";
+                    basePrefix = "dialogue-memory-temporal-storm-";
+                    break;
+                case CompanionPersonalMemoryType.CombatAdaptedToMelee:
+                case CompanionPersonalMemoryType.WaterEscapeCompleted:
+                case CompanionPersonalMemoryType.HarvestCompleted:
                     break;
                 default:
                     return false;
@@ -324,9 +329,18 @@ namespace CompanionsMod
             dialogueLearningEventDurationDays = memory.DurationDays;
             EnsurePersonalMemoriesLoaded();
             dialogueLearningPendingMemoryCount = CountUnmentionedPersonalMemories();
-            bool sent = TrySendDialogueFromPool(owner, prefix, 4, null);
+
+            // Las experiencias nuevas se expresan con el generador. Para los dos
+            // recuerdos históricos se alterna entre la composición y sus frases base,
+            // que siguen disponibles sin cambios como parte de la identidad del NPC.
+            bool useGeneratedPhrase = basePrefix == null || rand.NextDouble() < 0.55d;
+            bool sent = useGeneratedPhrase && TrySendGeneratedExperiencePhrase(owner, memory);
+            if (!sent && basePrefix != null)
+                sent = TrySendDialogueFromPool(owner, basePrefix, 4, null);
+
             dialogueLearningEventAgeDays = 0d;
             dialogueLearningEventDurationDays = 0d;
+            dialogueLearningPendingMemoryCount = 0;
             if (sent)
             {
                 MarkPersonalMemoryMentioned(memory);
@@ -345,7 +359,8 @@ namespace CompanionsMod
                 action = DecisionLearningAction.DialogueNearDeath;
             else if (key.StartsWith("dialogue-memory-temporal-storm-", StringComparison.Ordinal))
                 action = DecisionLearningAction.DialogueTemporalStorm;
-            else if (key.StartsWith("dialogue-context-", StringComparison.Ordinal))
+            else if (key.StartsWith("dialogue-generated-experience-", StringComparison.Ordinal)
+                || key.StartsWith("dialogue-context-", StringComparison.Ordinal))
                 action = DecisionLearningAction.DialogueContext;
             else if (key.StartsWith("dialogue-lore-", StringComparison.Ordinal))
                 action = DecisionLearningAction.DialogueLore;

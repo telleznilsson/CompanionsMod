@@ -25,12 +25,7 @@ namespace CompanionsMod
 
             double rise = edge.Surface - from.Surface;
             double penalty = column.Hazard ? 2.4d : 0d;
-            // El peso 0 se aprendió para evitar que las rutas terrestres crucen
-            // líquidos. Una arista marcada Water ya fue validada como columna de
-            // agua nadable por el grafo mixto; penalizarla aquí duplicaría ese veto
-            // y podría hacer que el combate prefiriera rutas terrestres artificialmente.
-            if (!edge.Water && (column.Liquid || column.Shape == TerrainShape.Lake))
-                penalty += navShapeWeight[0];
+            if (column.Liquid || column.Shape == TerrainShape.Lake) penalty += navShapeWeight[0];
             if (column.Shape == TerrainShape.Hole || rise < -2.5d) penalty += navShapeWeight[1];
             if (column.Shape == TerrainShape.Cliff || rise > 2.5d) penalty += navShapeWeight[2];
             if (column.Tree) penalty += navShapeWeight[3];

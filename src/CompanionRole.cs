@@ -20,7 +20,8 @@ namespace CompanionsMod
         SetOrder = 5,       // Role = CompanionOrder (continuar / pausar / seguirme)
         SetHome = 7,        // Hogar = donde estás ahora
         SetWorkConfig = 8,  // Rol + modo opcional + radio de trabajo
-        ToggleMount = 9     // Montar como pasajero / desmontar
+        ToggleMount = 9,    // Montar como pasajero / desmontar
+        OpenDress = 10      // Abrir ropa y accesorios cosméticos del acompañante
     }
 
     public enum CompanionGuardianMode
@@ -53,6 +54,8 @@ namespace CompanionsMod
     {
         [ProtoMember(1)] public long EntityId;
         [ProtoMember(2)] public byte[] Data;
+        // El servidor cierra el inventario cuando el NPC muere, desaparece o pierde el contrato.
+        [ProtoMember(3)] public bool Close;
     }
 
 
@@ -62,5 +65,38 @@ namespace CompanionsMod
     {
         [ProtoMember(1)] public long EntityId;
         [ProtoMember(2)] public int TalkType;
+    }
+
+    /// <summary>Cliente -> servidor: fija una sola vez el nombre y aspecto del acompañante contratado.</summary>
+    [ProtoContract]
+    public class CompanionAppearancePacket
+    {
+        [ProtoMember(1)] public long EntityId;
+        [ProtoMember(2)] public string Name;
+        [ProtoMember(3)] public string[] PartCodes;
+        [ProtoMember(4)] public string[] VariantCodes;
+    }
+
+    /// <summary>Servidor -> cliente: confirma o rechaza la fijación cosmética.</summary>
+    [ProtoContract]
+    public class CompanionAppearanceResultPacket
+    {
+        [ProtoMember(1)] public long EntityId;
+        [ProtoMember(2)] public bool Accepted;
+    }
+
+    /// <summary>Servidor -> cliente: abre la personalización inicial tras contratar por primera vez.</summary>
+    [ProtoContract]
+    public class CompanionAppearancePromptPacket
+    {
+        [ProtoMember(1)] public long EntityId;
+    }
+
+    /// <summary>Servidor -> cliente: abre o cierra el inventario de ropa y accesorios del NPC.</summary>
+    [ProtoContract]
+    public class CompanionDressPacket
+    {
+        [ProtoMember(1)] public long EntityId;
+        [ProtoMember(2)] public bool Close;
     }
 }

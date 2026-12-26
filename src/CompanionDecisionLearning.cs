@@ -78,7 +78,9 @@ namespace CompanionsMod
     internal sealed class CompanionDecisionLearning
     {
         const int Magic = 0x43444C4E; // CDLN
-        const int FormatVersion = 8;
+        const int FormatVersion = 10;
+        const int Version9FormatVersion = 9;
+        const int Version8FormatVersion = 8;
         const int Version7FormatVersion = 7;
         const int Version6FormatVersion = 6;
         const int Version5FormatVersion = 5;
@@ -87,7 +89,9 @@ namespace CompanionsMod
         const int PreviousFormatVersion = 2;
         const int LegacyFormatVersion = 1;
         const int OutcomeCount = 12;
-        const int InputCount = 55;
+        const int InputCount = 80;
+        const int Version9InputCount = 59;
+        const int Version8InputCount = 55;
         const int Version7InputCount = 54;
         const int PreviousInputCount = 44;
         const int LegacyInputCount = 36;
@@ -584,11 +588,18 @@ namespace CompanionsMod
             outcomeCounts[domain, action, outcomeIndex]++;
             dirty = true;
 
-            // Los sucesos ambiguos o externos se conservan como telemetría. No deben
-            // entrar en replay, desplazar muestras útiles ni enseñar un falso negativo.
-            if (!IsTrainableOutcome(outcome)) return;
+            // Los sucesos ambiguos o externos se conservan como telemetría. En combate,
+            // sin embargo, una ruta de tiro confirmada como imposible (PathUnavailable)
+            // o un golpe/proyectil bloqueado por geometría (WorldBlocked) sí describen
+            // un riesgo contextual de la acción Bow/Melee/Aim/Separate. Se entrenan solo
+            // en esas acciones y solo en el dominio Combat; Navigation y Survival siguen
+            // excluyendo las mismas causas para no confundir fallos del mundo con malas
+            // decisiones del acompañante.
+            if (!IsTrainableOutcome(domain, action, outcome)) return;
 
-            bool failed = IsFailureOutcome(outcome);
+            bool failed = IsFailureOutcome(domain, action, outcome);
+            if (IsCombatEnvironmentalFailure(domain, action, outcome))
+                severity = outcome == DecisionLearningOutcome.PathUnavailable ? 0.28f : 0.34f;
             severity = failed ? Clamp01(severity) : 0f;
             if (HasEnoughExperience((DecisionLearningDomain)domain, (DecisionLearningAction)action))
             {
@@ -664,6 +675,45 @@ namespace CompanionsMod
                 || outcome == DecisionLearningOutcome.ExecutionFailure;
         }
 
+        static bool IsCombatEnvironmentalFailure(int domain, int action,
+            DecisionLearningOutcome outcome)
+        {
+            if (domain != (int)DecisionLearningDomain.Combat) return false;
+
+            bool combatAction = action == (int)DecisionLearningAction.Melee
+                || action == (int)DecisionLearningAction.Bow
+                || action == (int)DecisionLearningAction.Separate
+                || action == (int)DecisionLearningAction.CombatBowAim
+                || action == (int)DecisionLearningAction.CombatTargetPriority;
+            if (!combatAction) return false;
+
+            // NoPath es útil para aprender que ese estilo/maniobra no resultó accesible
+            // en el contexto evaluado. WorldBlocked aporta evidencia para melee, tiro y
+            // puntería, pero no se usa para la prioridad de objetivos.
+            if (outcome == DecisionLearningOutcome.PathUnavailable)
+                return action == (int)DecisionLearningAction.Bow
+                    || action == (int)DecisionLearningAction.Melee
+                    || action == (int)DecisionLearningAction.Separate
+                    || action == (int)DecisionLearningAction.CombatBowAim;
+            if (outcome == DecisionLearningOutcome.WorldBlocked)
+                return action == (int)DecisionLearningAction.Melee
+                    || action == (int)DecisionLearningAction.Separate
+                    || action == (int)DecisionLearningAction.CombatBowAim;
+            return false;
+        }
+
+        static bool IsTrainableOutcome(int domain, int action, DecisionLearningOutcome outcome)
+        {
+            return IsTrainableOutcome(outcome)
+                || IsCombatEnvironmentalFailure(domain, action, outcome);
+        }
+
+        static bool IsFailureOutcome(int domain, int action, DecisionLearningOutcome outcome)
+        {
+            return IsFailureOutcome(outcome)
+                || IsCombatEnvironmentalFailure(domain, action, outcome);
+        }
+
         int SelectPriorityReplaySample(int preferredDomain, int preferredAction)
         {
             int bestIndex = -1;
@@ -731,7 +781,7 @@ namespace CompanionsMod
             float targetFailure = failed ? 1f : 0f;
             float targetSeverity = failed ? experienceSeverity[globalIndex] / 255f : 0f;
 
-            // Forward pass: tronco compartido 55 -> 64 -> 32 y dos salidas comunes.
+            // Forward pass: tronco compartido 80 -> 64 -> 32 y dos salidas comunes.
             for (int h = 0; h < Hidden1Count; h++)
             {
                 float sum = model.B1[h];
@@ -1116,8 +1166,8 @@ namespace CompanionsMod
                 {
                     byte[] buffer = new byte[8192];
                     int read;
-                    // 150.000 muestras x 55 entradas, más etiquetas y estado Adam,
-                    // superan ligeramente 8 MiB sin comprimir. 16 MiB deja margen acotado.
+                    // 150.000 muestras x 80 entradas, más etiquetas y estado Adam,
+                    // permanecen dentro del límite acotado de 16 MiB.
                     while ((read = deflate.Read(buffer, 0, buffer.Length)) > 0)
                     {
                         if (output.Length + read > 16 * 1024 * 1024) return FailDeserialize();
@@ -1137,21 +1187,30 @@ namespace CompanionsMod
                     if (version == Version3FormatVersion) return DeserializeVersion3(reader, raw);
                     if (version != Version4FormatVersion && version != Version5FormatVersion
                         && version != Version6FormatVersion && version != Version7FormatVersion
+                        && version != Version8FormatVersion && version != Version9FormatVersion
                         && version != FormatVersion)
                         return FailDeserialize();
 
                     bool currentInputLayout = version == FormatVersion;
+                    bool version9InputLayout = version == Version9FormatVersion;
+                    bool version8InputLayout = version == Version8FormatVersion;
                     if (version >= Version6FormatVersion)
                     {
                         model.Step = Math.Max(0L, reader.ReadInt64());
                         if (currentInputLayout) ReadFloatArray(reader, model.W1);
+                        else if (version9InputLayout) ReadExpandedVersion9InputMatrix(reader, model.W1);
+                        else if (version8InputLayout) ReadExpandedVersion8InputMatrix(reader, model.W1);
                         else ReadExpandedInputMatrix(reader, model.W1);
                         ReadFloatArray(reader, model.B1);
                         ReadFloatArray(reader, model.W2); ReadFloatArray(reader, model.B2);
                         ReadFloatArray(reader, model.W3); ReadFloatArray(reader, model.B3);
                         if (currentInputLayout) ReadFloatArray(reader, model.M1);
+                        else if (version9InputLayout) ReadExpandedVersion9InputMatrix(reader, model.M1);
+                        else if (version8InputLayout) ReadExpandedVersion8InputMatrix(reader, model.M1);
                         else ReadExpandedInputMatrix(reader, model.M1);
                         if (currentInputLayout) ReadFloatArray(reader, model.V1);
+                        else if (version9InputLayout) ReadExpandedVersion9InputMatrix(reader, model.V1);
+                        else if (version8InputLayout) ReadExpandedVersion8InputMatrix(reader, model.V1);
                         else ReadExpandedInputMatrix(reader, model.V1);
                         ReadFloatArray(reader, model.MB1); ReadFloatArray(reader, model.VB1);
                         ReadFloatArray(reader, model.M2); ReadFloatArray(reader, model.V2);
@@ -1168,11 +1227,15 @@ namespace CompanionsMod
 
                     bool typedOutcomes = version >= Version5FormatVersion
                         && version < Version7FormatVersion;
-                    int storedDomainCount = currentInputLayout ? DomainCount : LegacyDomainCount;
-                    int maxDomainSamples = currentInputLayout ? DomainExperienceCapacity
+                    int storedDomainCount = (currentInputLayout || version9InputLayout || version8InputLayout)
+                        ? DomainCount : LegacyDomainCount;
+                    int maxDomainSamples = (currentInputLayout || version9InputLayout || version8InputLayout)
+                        ? DomainExperienceCapacity
                         : version == Version7FormatVersion ? Version7DomainExperienceCapacity
                         : LegacyDomainExperienceCapacity;
-                    int storedInputCount = currentInputLayout ? InputCount : Version7InputCount;
+                    int storedInputCount = currentInputLayout ? InputCount
+                        : version9InputLayout ? Version9InputCount
+                        : version8InputLayout ? Version8InputCount : Version7InputCount;
                     ReadMetricsAndExperiences(reader, raw, typedOutcomes, maxDomainSamples,
                         storedDomainCount, storedInputCount);
                     if (raw.Position != raw.Length) return FailDeserialize();
@@ -1182,8 +1245,8 @@ namespace CompanionsMod
                 SanitizeRetiredLearningState(preserveSurvival);
                 RebuildActionPrototypes();
                 if (deserializedVersion < Version6FormatVersion) RebuildSharedNetworkFromReplay();
-                // v6/v7 conservaron pesos y Adam; solo se expandió la entrada one-hot
-                // con una fila neutral y se trasladaron las muestras al vector 55/5.
+                // v6-v9 conservaron pesos y Adam. Las migraciones amplían solo las
+                // entradas semánticas nuevas con valores neutrales, preservando lo aprendido.
                 migratedFromLegacy = deserializedVersion < FormatVersion;
                 dirty = migratedFromLegacy;
                 return true;
@@ -1204,6 +1267,40 @@ namespace CompanionsMod
                 for (int h = 0; h < Hidden1Count; h++)
                     destination[newInput * Hidden1Count + h] = ReadFinite(reader);
             }
+        }
+
+        void ReadExpandedVersion9InputMatrix(BinaryReader reader, float[] destination)
+        {
+            Array.Clear(destination, 0, destination.Length);
+            for (int oldInput = 0; oldInput < Version9InputCount; oldInput++)
+            for (int h = 0; h < Hidden1Count; h++)
+                destination[oldInput * Hidden1Count + h] = ReadFinite(reader);
+        }
+
+        void ReadExpandedVersion8InputMatrix(BinaryReader reader, float[] destination)
+        {
+            Array.Clear(destination, 0, destination.Length);
+            for (int oldInput = 0; oldInput < Version8InputCount; oldInput++)
+            for (int h = 0; h < Hidden1Count; h++)
+                destination[oldInput * Hidden1Count + h] = ReadFinite(reader);
+        }
+
+        static byte[] ExpandVersion9Sample(byte[] previous)
+        {
+            if (previous == null || previous.Length != Version9InputCount)
+                throw new InvalidDataException("Invalid v9 input vector");
+            byte[] expanded = new byte[InputCount];
+            Array.Copy(previous, expanded, previous.Length);
+            return expanded;
+        }
+
+        static byte[] ExpandVersion8Sample(byte[] previous)
+        {
+            if (previous == null || previous.Length != Version8InputCount)
+                throw new InvalidDataException("Invalid v8 input vector");
+            byte[] expanded = new byte[InputCount];
+            Array.Copy(previous, expanded, previous.Length);
+            return expanded;
         }
 
         static byte[] ExpandVersion7Sample(byte[] previous)
@@ -1267,11 +1364,25 @@ namespace CompanionsMod
                     DecisionLearningOutcome outcome = typedOutcomes
                         ? (DecisionLearningOutcome)reader.ReadByte()
                         : failed ? DecisionLearningOutcome.LegacyFailure : DecisionLearningOutcome.LegacySuccess;
+                    // v5-v7 almacenaban cuatro dominios y el bloque de acciones
+                    // comenzaba en el índice 4. Leer con la plantilla actual de cinco
+                    // dominios antes de ExpandVersion7Sample desplazaría la acción una
+                    // posición y podría rechazar replay histórico válido.
+                    int sampleDomain = storedInputCount == Version7InputCount
+                        ? ReadLegacyDomain(sample, 0) : ReadDomain(sample, 0);
+                    int sampleAction = storedInputCount == Version7InputCount
+                        ? ReadLegacyAction(sample, 0) : ReadAction(sample, 0);
                     if ((int)outcome < 0 || (int)outcome >= OutcomeCount
-                        || !IsTrainableOutcome(outcome) || IsFailureOutcome(outcome) != failed)
+                        || sampleDomain != d
+                        || !IsTrainableOutcome(sampleDomain, sampleAction, outcome)
+                        || IsFailureOutcome(sampleDomain, sampleAction, outcome) != failed)
                         throw new InvalidDataException("Invalid replay outcome");
                     if (storedInputCount == Version7InputCount)
                         sample = ExpandVersion7Sample(sample);
+                    else if (storedInputCount == Version8InputCount)
+                        sample = ExpandVersion8Sample(sample);
+                    else if (storedInputCount == Version9InputCount)
+                        sample = ExpandVersion9Sample(sample);
                     InsertLoadedExperience(sample, failed, severity, d, outcome, false);
                 }
             }
@@ -1324,7 +1435,7 @@ namespace CompanionsMod
         }
 
         /// <summary>
-        /// Migra el formato v2 (44 entradas) al contexto actual de 55 entradas.
+        /// Migra el formato v2 (44 entradas) al contexto histórico de 55 entradas.
         /// Las matrices antiguas por dominio se consumen y validan, y la red compartida
         /// se reconstruye desde el replay conservado; las diez entradas nuevas comienzan
         /// como desconocidas/neutral en las muestras históricas.
@@ -1386,7 +1497,7 @@ namespace CompanionsMod
                 int count = reader.ReadInt32();
                 if (count < 0 || count > LegacyExperienceCapacity) return FailDeserialize();
                 // El modelo histórico compartido de 36x16 se descarta después de validar su
-                // longitud; la nueva red 55-64-32 se reconstruye desde las experiencias.
+                // longitud; la nueva red 59-64-32 se reconstruye desde las experiencias.
                 for (int i = 0; i < LegacyInputCount; i++)
                 for (int h = 0; h < LegacyHiddenCount; h++) ReadFinite(reader);
                 for (int h = 0; h < LegacyHiddenCount; h++) ReadFinite(reader);
@@ -1477,8 +1588,8 @@ namespace CompanionsMod
             int domain = ReadDomain(sample, 0);
             int action = ReadAction(sample, 0);
             if (domain != expectedDomain || IsRetiredLearningPair(domain, action)
-                || !IsTrainableOutcome(outcome)
-                || IsFailureOutcome(outcome) != failed) return;
+                || !IsTrainableOutcome(domain, action, outcome)
+                || IsFailureOutcome(domain, action, outcome) != failed) return;
             if (countOutcome) outcomeCounts[domain, action, (int)outcome]++;
             int localIndex = nextDomainIndex[domain];
             int globalIndex = domain * DomainExperienceCapacity + localIndex;

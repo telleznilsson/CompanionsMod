@@ -18,8 +18,8 @@ namespace CompanionsMod
     public partial class CompanionWorker
     {
         enum BKind : byte { Normal, Ladder, Door, Trapdoor, Liquid, Stairs, Ramp }
-        enum StepKind : byte { Walk, Door, ClimbUp, ClimbDown, Leap, WaterLeap }
-        enum NavLeapPhase : byte { None, AlignTakeoff, AlignWaterLaunch, AlignWaterSurface, Airborne }
+        enum StepKind : byte { Walk, Door, ClimbUp, ClimbDown, Leap }
+        enum NavLeapPhase : byte { None, AlignTakeoff, Airborne }
 
         public enum WaterRouteKind : byte { None, Wade, Swim, Exit, Mixed }
 
@@ -73,8 +73,6 @@ namespace CompanionsMod
             public BlockPos Door;
             public bool Ladder;
             public bool SurfaceConnector;
-            public bool Water, WaterAscend;
-            public int WaterDepth;
         }
 
         sealed class NodeRec
@@ -92,7 +90,7 @@ namespace CompanionsMod
         sealed class NavSearchStats
         {
             public int StartChecked, StartValid, StartUnstandable, StartUnsupported, StartLiquid;
-            public int Expanded, PeakOpen, Neighbors, WalkEdges, WaterEdges, WaterEntryEdges, WaterExitEdges, BlockedEdges, ClimbProbes, ClimbUpEdges, ClimbDownEdges;
+            public int Expanded, PeakOpen, Neighbors, WalkEdges, BlockedEdges, ClimbProbes, ClimbUpEdges, ClimbDownEdges;
             public int RejectUnstandable, RejectUnsupported, RejectLiquid, RejectStepUp, RejectDrop;
             public int RejectHeadroom, RejectDropColumn, RejectDiagonalBody, RejectDiagonalSupport;
             public int ClimbRejectUnloaded, ClimbRejectNoConnector, ClimbRejectLiquid, ClimbRejectBlocked;
@@ -110,9 +108,7 @@ namespace CompanionsMod
                     + "; inicioRechazado[sinApoyo=" + StartUnstandable + ",sinSoporte=" + StartUnsupported + ",liquido=" + StartLiquid + "]"
                     + "; expandidos=" + Expanded + "; picoAbiertos=" + PeakOpen
                     + "; cercanos=" + ClosestNode + "; h=" + (ClosestHeuristic == double.MaxValue ? "-" : ClosestHeuristic.ToString("0.00"))
-                    + "; aristas[caminar=" + WalkEdges + ",agua=" + WaterEdges + ",entradaAgua=" + WaterEntryEdges
-                    + ",salidaAgua=" + WaterExitEdges + ",bloqueadas=" + BlockedEdges + ",escaleraArriba=" + ClimbUpEdges
-                    + ",escaleraAbajo=" + ClimbDownEdges + ",nodosEscalera=" + LadderNodesExpanded + ",sondas=" + ClimbProbes + "]"
+                    + "; aristas[caminar=" + WalkEdges + ",bloqueadas=" + BlockedEdges + ",escaleraArriba=" + ClimbUpEdges + ",escaleraAbajo=" + ClimbDownEdges + ",nodosEscalera=" + LadderNodesExpanded + ",sondas=" + ClimbProbes + "]"
                     + "; rechazos[sinApoyo=" + RejectUnstandable + ",sinSoporte=" + RejectUnsupported + ",liquido=" + RejectLiquid
                     + ",subida=" + RejectStepUp + ",caida=" + RejectDrop + ",altura=" + RejectHeadroom
                     + ",columna=" + RejectDropColumn + ",diagonalCuerpo=" + RejectDiagonalBody + ",diagonalSoporte=" + RejectDiagonalSupport + "]"
@@ -130,70 +126,43 @@ namespace CompanionsMod
         const int MaxExpand = 7000;
         const int WaterExitSearchRadius = 48;
         const int WaterExitExpansionsPerTick = 280;
-        // Primero se busca una salida caminable por agua somera. Si no existe,
-        // se permite WaterLeap en una segunda pasada acotada del mismo A*.
-        const int WaterExitWadeMaxExpanded = 6000;
         const int WaterExitMaxExpanded = 9000;
-        // Tolerancia horizontal anterior al impulso. La trayectoria AABB vuelve a
-        // validarse desde la posición real; este margen no autoriza colisiones.
-        const double WaterLeapLaunchCenterTolerance = 0.09d;
         const float WaterExitRetrySeconds = 2.5f;
         const float WaterExitRetryMaxSeconds = 15f;
         const double CompanionBodyHeight = 1.85;
 
         bool waterEscapeRouteActive;
         bool waterExitSearchActive;
-        // Opt-in por recorrido: las tareas ordinarias siguen usando terreno seco;
-        // combate puede solicitar el grafo mixto sin relajar TryStand ni las reglas de suelo.
-        bool navAllowWaterTraversal;
-        readonly List<Edge> waterExitEdges = new List<Edge>(16);
         float waterEscapeRetryTimer;
         float waterAscendPulseCooldown;
         int waterExitExpanded;
-        int waterExitPassExpanded;
-        bool waterExitAllowWaterLeap;
         int waterExitFailureStreak;
         Vec3d waterExitLastFailurePos;
-        // Una orilla que el seguidor no pudo alcanzar físicamente se evita solo
-        // durante la siguiente búsqueda de WaterEscape; el resto del A* mixto no cambia.
-        int waterExitRejectedShoreX = int.MinValue;
-        int waterExitRejectedShoreZ = int.MinValue;
-        long waterExitRejectedShoreUntilMs;
         NodeRec waterExitStart, waterExitGoal;
         string waterExitFailureReason;
         readonly Dictionary<(int, int, int), NodeRec> waterExitNodes =
             new Dictionary<(int, int, int), NodeRec>(512);
         readonly PriorityQueue<NodeRec, double> waterExitOpen = new PriorityQueue<NodeRec, double>();
-        // 3 x 3 x 3 clases (origen seco/somero/profundo, destino seco/somero/profundo, desnivel).
-        // Evita ejecutar una predicción neuronal por cada arista de las 9.000 expansiones.
-        readonly double[] waterExitLearningPenaltyCache = new double[27];
-        readonly bool[] waterExitLearningPenaltyEvaluated = new bool[27];
+        // Caché acotada por el vector completo de decisión y contexto del destino.
+        // Evita reutilizar el riesgo de un lago en otra transición ambiental distinta.
+        readonly Dictionary<ulong, double> waterExitLearningPenaltyCache =
+            new Dictionary<ulong, double>();
         WaterRouteKind waterRouteKind;
-        float waterContactDepthProbeTimer;
-        bool waterContactDepthSampleValid;
-        int waterContactDepthSample;
-        int waterContactSampleX = int.MinValue, waterContactSampleY = int.MinValue,
-            waterContactSampleZ = int.MinValue, waterContactSampleDimension = int.MinValue;
 
         public WaterRouteKind CurrentWaterRoute => waterRouteKind;
         // Las bajadas de dos y tres bloques son aristas normales solo cuando toda la
         // columna de caída está cargada y libre y el destino tiene apoyo sólido.
         static readonly int[] DyOrder = { 0, 1, -1, -2, -3 };
-        static readonly (int X, int Z)[] WaterCardinalDirections =
-            { (1, 0), (-1, 0), (0, 1), (0, -1) };
         const double WalkMaxSafeDrop = 3.0;
+        static readonly (int X, int Z)[] WaterExitDirections =
+            { (1, 0), (-1, 0), (0, 1), (0, -1) };
 
         // ---- estado de la ruta ----
         List<PathStep> path;
         int pathIdx, replans, pathFailStreak;
         bool stepStarted, stepStuck, stepJumpTriggered, stepWalkJumpRetried, lastPlanNoStart;
-        // Estado de las transiciones físicas 3D Leap/WaterLeap del ejecutor compartido.
+        // Estado de la transición de salto físico 3D (StepKind.Leap) en ejecución.
         bool leapJumped, leapLeftGround, leapAlignCommanded;
-        bool waterLeapInProgress;
-        float waterLeapSurfaceNoProgress;
-        double waterLeapSurfaceLastY;
-        float waterLeapAlignNoProgress;
-        double waterLeapAlignLastDistance = double.PositiveInfinity;
         NavLeapPhase leapPhase;
         float leapTimer;
         // Velocidad calculada para que el movimiento físico siga el arco que A* validó.
@@ -207,9 +176,6 @@ namespace CompanionsMod
         long followGroundTargetSampleMs;
         Vec3d followGroundTarget, followGroundOwnerSample;
         readonly HashSet<(int, int, int, int, int, int)> blockedLeapEdges = new HashSet<(int, int, int, int, int, int)>();
-        // Las salidas desde agua profunda tienen bloqueos dirigidos propios: no deben
-        // contaminar una transición de salto terrestre que comparta coordenadas/cota.
-        readonly HashSet<(int, int, int, int, int, int)> blockedWaterLeapEdges = new HashSet<(int, int, int, int, int, int)>();
         // Si el Guardia ya inició una secuencia de escalera durante el combate,
         // se conserva hasta alcanzar el siguiente paso horizontal de salida.
         // No se comparte con Escolta, otros roles ni navegación fuera de Guardia.
@@ -234,6 +200,10 @@ namespace CompanionsMod
         readonly Dictionary<(int, int, int), double> topAtCache = new Dictionary<(int, int, int), double>();
         readonly Dictionary<(int, int, int), TerrainSample> terrainCache = new Dictionary<(int, int, int), TerrainSample>();
         readonly Dictionary<(int, int, int), bool> loadedCellCache = new Dictionary<(int, int, int), bool>();
+        // Caché local, válida solo durante el cálculo A* actual, de caídas profundas
+        // cuya superficie de aterrizaje conserva una salida terrestre próxima.
+        readonly Dictionary<(int, int, int, int), bool> safeDropExitCache =
+            new Dictionary<(int, int, int, int), bool>();
         readonly BlockPos tmp = new BlockPos(0, 0, 0);
         int navDimension;
         IBlockAccessor navBa;
@@ -289,15 +259,24 @@ namespace CompanionsMod
 
         System.Func<Vec3d, bool> GetGuardCombatPathFilter()
         {
-            if (!IsGuardCombatNavigation() || IsGuardSkinExcursionActive()) return null;
-            BlockPos center = PatrolCenter();
-            return point => InsideGuardRadius(point, center);
+            // Combinar los límites espaciales reales del combate actual. Guardia puede
+            // tener un radio fijo de patrulla; tormenta y Escolta añaden una burbuja local
+            // alrededor del dueño. Un filtro debe respetar ambos cuando coexisten.
+            BlockPos guardCenter = IsGuardCombatNavigation() && !IsGuardSkinExcursionActive()
+                ? (combatNavigationGuardContextKnown ? combatNavigationGuardCenter : PatrolCenter())
+                : null;
+            Vec3d localCenter = combatNavigationLocalContextKnown
+                ? combatNavigationLocalCenter : null;
+            double localRadius = combatNavigationLocalContextKnown
+                ? combatNavigationLocalRadius : 0d;
+            if (guardCenter == null && (localCenter == null || localRadius <= 0d)) return null;
+            return point => (guardCenter == null || InsideGuardRadius(point, guardCenter))
+                && (localCenter == null || localRadius <= 0d
+                    || point.DistanceTo(localCenter) <= localRadius);
         }
 
         static string DescribePathStep(PathStep step)
         {
-            if (step.Kind == StepKind.WaterLeap)
-                return "WaterLeap(desde=" + step.LeapFrom + ",hasta=" + step.Target + ")";
             if (step.Kind == StepKind.Leap)
                 return "Leap(hueco=" + step.LeapGapCells + ",distancia=" + (step.LeapGapCells + 1)
                     + ",desde=" + step.LeapFrom + ",hasta=" + step.Target + ")";
@@ -307,7 +286,7 @@ namespace CompanionsMod
         string DescribeExplorationPath(List<PathStep> steps)
         {
             if (steps == null) return "sin-pasos";
-            int walk = 0, doors = 0, up = 0, down = 0, leaps = 0, waterLeaps = 0;
+            int walk = 0, doors = 0, up = 0, down = 0, leaps = 0;
             for (int i = 0; i < steps.Count; i++)
             {
                 switch (steps[i].Kind)
@@ -317,12 +296,11 @@ namespace CompanionsMod
                     case StepKind.ClimbUp: up++; break;
                     case StepKind.ClimbDown: down++; break;
                     case StepKind.Leap: leaps++; break;
-                    case StepKind.WaterLeap: waterLeaps++; break;
                 }
             }
             var sample = new List<string>(Math.Min(8, steps.Count));
             for (int i = 0; i < steps.Count && i < 8; i++) sample.Add(i + ":" + DescribePathStep(steps[i]));
-            return "pasos=" + steps.Count + "[caminar=" + walk + ",puertas=" + doors + ",subir=" + up + ",bajar=" + down + ",saltos=" + leaps + ",saltosAgua=" + waterLeaps
+            return "pasos=" + steps.Count + "[caminar=" + walk + ",puertas=" + doors + ",subir=" + up + ",bajar=" + down + ",saltos=" + leaps
                 + "]; primeros=" + (sample.Count == 0 ? "-" : string.Join(" | ", sample));
         }
 
@@ -334,14 +312,14 @@ namespace CompanionsMod
             topAtCache.Clear();
             terrainCache.Clear();
             loadedCellCache.Clear();
+            safeDropExitCache.Clear();
             multiDoorCache.Clear();
         }
 
         // =====================================================================
         // API usada por el resto del worker
         // =====================================================================
-        void GoTo(Vec3d target, float speed, float stopDist, double retarget = 1.0, bool keepMode = false,
-            bool allowWaterTraversal = false, long combatTargetEntityId = 0L)
+        void GoTo(Vec3d target, float speed, float stopDist, double retarget = 1.0, bool keepMode = false)
         {
             if (ShouldPreserveGuardCombatClimbTransition())
             {
@@ -349,27 +327,17 @@ namespace CompanionsMod
                     "conservo la secuencia de escalera del Guardia; aplazo el nuevo destino hasta salir a la plataforma");
                 return;
             }
-            bool waterModeChanged = navAllowWaterTraversal != allowWaterTraversal;
-            if (combatTargetEntityId == 0L || (combatNavigationTargetEntityId != 0L
-                && combatNavigationTargetEntityId != combatTargetEntityId))
-                ClearCombatNavigationOwnership();
-            navAllowWaterTraversal = allowWaterTraversal;
 
             // Si cambió el destino, los fallos de apoyo del objetivo anterior ya no aplican.
             if (navStartFailedTarget != null && navStartFailedTarget.DistanceTo(target) >= Math.Max(0.5, retarget))
                 ClearStartNodeRetry();
 
-            if (navigating && navTarget != null && navTarget.DistanceTo(target) < retarget && !waterModeChanged)
-            {
-                if (combatTargetEntityId != 0L) MarkCombatNavigationOwnership(combatTargetEntityId, allowWaterTraversal);
-                return;
-            }
+            if (navigating && navTarget != null && navTarget.DistanceTo(target) < retarget) return;
 
             // Un destino distinto reemplaza la retirada anterior; repetir la misma orden
             // durante el seguimiento no debe borrar su muestra pendiente.
             ClearCombatRetreatLearningPending();
-            if (!waterModeChanged && navStartFailedTarget != null
-                && navStartFailedTarget.DistanceTo(target) < Math.Max(0.5, retarget)
+            if (navStartFailedTarget != null && navStartFailedTarget.DistanceTo(target) < Math.Max(0.5, retarget)
                 && navStartRetryTimer > 0f) return;
 
             // En los trabajos vegetales y en Follow, los objetivos cambian mientras
@@ -378,19 +346,15 @@ namespace CompanionsMod
             bool followOrder = comp != null && comp.IsHired
                 && comp.Order == CompanionOrder.Follow && !directMode;
             double noPathSuppressionRadius = job == Job.HarvestGrass || followOrder ? 0.75 : 3.0;
-            if (!waterModeChanged && !directMode && noPathTarget != null
-                && noPathTarget.DistanceTo(target) < noPathSuppressionRadius
+            if (!directMode && noPathTarget != null && noPathTarget.DistanceTo(target) < noPathSuppressionRadius
                 && sapi.World.ElapsedMilliseconds < noPathUntilMs)
             {
                 navigating = false;
-                navAllowWaterTraversal = false;
-                ClearCombatNavigationOwnership();
                 return;
             }
 
-            ClearCombatNavigationOwnership();
             tai.PathTraverser.Stop();
-            if (!keepMode || allowWaterTraversal) directMode = false;
+            if (!keepMode) directMode = false;
             stuck = false;
             failRequested = false;
             navTarget = target.Clone();
@@ -403,14 +367,12 @@ namespace CompanionsMod
             replans = 0;
             blockedCells.Clear();
             blockedLeapEdges.Clear();
-            blockedWaterLeapEdges.Clear();
 
             if (directMode)
             {
                 Action reached = () =>
                 {
                     navigating = false;
-                    navAllowWaterTraversal = false;
                     RecordCombatRetreatLearningOutcome(DecisionLearningOutcome.Success);
                     StopWalkAnim();
                 };
@@ -427,8 +389,6 @@ namespace CompanionsMod
             if (!PlanPath("inicio"))
             {
                 navigating = false;
-                navAllowWaterTraversal = false;
-                ClearCombatNavigationOwnership();
                 if (lastPlanNoStart)
                 {
                     // Antes esta rama dejaba stuck=false y no registraba el motivo.
@@ -474,7 +434,6 @@ namespace CompanionsMod
                 return;
             }
             ClearStartNodeRetry();
-            if (combatTargetEntityId != 0L) MarkCombatNavigationOwnership(combatTargetEntityId, allowWaterTraversal);
             StartWalkAnim(speed >= 0.045f ? "sprint" : "walk");
         }
 
@@ -482,8 +441,7 @@ namespace CompanionsMod
         /// Inicia una ruta ya confirmada por FindPath. Se reutiliza en tareas que
         /// prevalidan un punto de interacción para no calcular A* una segunda vez.
         /// </summary>
-        void GoToWithPreparedPath(Vec3d target, float speed, float stopDist, List<PathStep> preparedPath,
-            bool allowWaterTraversal = false, long combatTargetEntityId = 0L)
+        void GoToWithPreparedPath(Vec3d target, float speed, float stopDist, List<PathStep> preparedPath)
         {
             if (target == null || preparedPath == null) return;
             if (ShouldPreserveGuardCombatClimbTransition())
@@ -493,18 +451,8 @@ namespace CompanionsMod
                 return;
             }
             if (tai == null || tai.PathTraverser == null) return;
-            bool waterModeChanged = navAllowWaterTraversal != allowWaterTraversal;
-            if (combatTargetEntityId == 0L || (combatNavigationTargetEntityId != 0L
-                && combatNavigationTargetEntityId != combatTargetEntityId))
-                ClearCombatNavigationOwnership();
-            navAllowWaterTraversal = allowWaterTraversal;
 
-            if (navigating && navTarget != null && navTarget.DistanceTo(target) < 0.45 && !waterModeChanged)
-            {
-                if (combatTargetEntityId != 0L) MarkCombatNavigationOwnership(combatTargetEntityId, allowWaterTraversal);
-                return;
-            }
-            ClearCombatNavigationOwnership();
+            if (navigating && navTarget != null && navTarget.DistanceTo(target) < 0.45) return;
             ClearCombatRetreatLearningPending();
 
             tai.PathTraverser.Stop();
@@ -526,7 +474,6 @@ namespace CompanionsMod
             replans = 0;
             blockedCells.Clear();
             blockedLeapEdges.Clear();
-            blockedWaterLeapEdges.Clear();
             noPathTarget = null;
             noPathUntilMs = 0;
             pathFailStreak = 0;
@@ -558,8 +505,6 @@ namespace CompanionsMod
                 }
             }
 
-            if (combatTargetEntityId != 0L)
-                MarkCombatNavigationOwnership(combatTargetEntityId, allowWaterTraversal);
             StartWalkAnim(speed >= 0.045f ? "sprint" : "walk");
         }
 
@@ -571,9 +516,9 @@ namespace CompanionsMod
         /// </summary>
         void TickWaterEscapeNavigation(float dt)
         {
-            // WaterEscape puede atravesar una franja Wade al salir. El estado visual
-            // swim depende de la física real de la entidad, no del mero contacto de pies.
-            SyncWaterAnimationWithPhysics();
+            // Mantener el estado de locomoción acuática desde el primer tick de agua,
+            // igual que el sistema anterior; la animación swim comienza al obtener ruta.
+            swimming = true;
             waterEscapeRetryTimer = Math.Max(0f, waterEscapeRetryTimer - Math.Max(0f, dt));
             if (waterEscapeRouteActive && navigating) return;
             if (waterEscapeRetryTimer > 0f) return;
@@ -596,29 +541,6 @@ namespace CompanionsMod
 
             StepWaterExitSearch();
             if (waterExitSearchActive) return;
-
-            // La posición también puede cambiar en el mismo tick que se extrae la
-            // primera orilla. No construir la ruta si su raíz ya quedó atrás.
-            if (waterExitGoal != null && waterExitStart != null
-                && ((int)Math.Floor(entity.Pos.X) != waterExitStart.X
-                    || (int)Math.Floor(entity.Pos.Z) != waterExitStart.Z))
-            {
-                int oldX = waterExitStart.X, oldZ = waterExitStart.Z;
-                if (BeginWaterExitSearch(out string restartReason))
-                {
-                    LogCd("astar-water-exit-stale-start", 2f,
-                        "A* descarta una salida recién calculada porque el NPC cambió de columna al terminar la búsqueda"
-                        + "; inicioAnterior=" + oldX + "," + oldZ
-                        + "; inicioFísico=" + (int)Math.Floor(entity.Pos.X) + "," + (int)Math.Floor(entity.Pos.Z));
-                }
-                else
-                {
-                    waterExitSearchActive = false;
-                    waterExitGoal = null;
-                    waterExitFailureReason = "inicio-acuático-desplazado:" + restartReason;
-                }
-                return;
-            }
 
             if (waterExitGoal == null)
             {
@@ -645,25 +567,17 @@ namespace CompanionsMod
             }
 
             int expanded = waterExitExpanded;
-            string exitStrategy = waterExitAllowWaterLeap
-                ? "respaldo-WaterLeap" : "preferencia-Wade-caminable";
             ResetWaterExitSearch();
             waterAscendPulseCooldown = 0f;
             waterEscapeRouteActive = true;
-            SyncWaterAnimationWithPhysics();
-            Log("A* acuático encontró salida " + waterRouteKind + "; estrategia=" + exitStrategy
-                + "; pasos=" + route.Count + "; expansiones=" + expanded
-                + "; " + DescribeExplorationPath(route)
-                + "; destino=" + exitTarget);
-            // Esta ruta fue creada por el grafo mixto. Mantener el mismo permiso
-            // en el ejecutor y en cualquier replan evita que una emergencia acuática
-            // pase accidentalmente a tratar sus siguientes pasos como navegación seca.
-            GoToWithPreparedPath(exitTarget, 0.04f, 0.35f, route,
-                allowWaterTraversal: true);
+            swimming = true;
+            if (!swimAnimOn) StartWalkAnim("swim");
+            Log("A* acuático encontró salida " + waterRouteKind + "; pasos=" + route.Count
+                + "; expansiones=" + expanded + "; destino=" + exitTarget);
+            GoToWithPreparedPath(exitTarget, 0.04f, 0.35f, route);
             if (!navigating)
             {
                 waterEscapeRouteActive = false;
-                navAllowWaterTraversal = false;
                 waterEscapeRetryTimer = ScheduleWaterExitRetry();
             }
             // No borrar la racha al crear una ruta: el siguiente intento debe poder
@@ -697,8 +611,6 @@ namespace CompanionsMod
 
         void CancelNavigationForWaterEscape()
         {
-            ClearCombatNavigationOwnership();
-            navAllowWaterTraversal = false;
             waterEscapeRouteActive = false;
             waterRouteKind = WaterRouteKind.None;
             tai?.PathTraverser?.Stop();
@@ -727,20 +639,13 @@ namespace CompanionsMod
             waterExitStart = null;
             waterExitGoal = null;
             waterExitExpanded = 0;
-            waterExitPassExpanded = 0;
-            waterExitAllowWaterLeap = false;
             waterExitFailureReason = null;
-            Array.Clear(waterExitLearningPenaltyCache, 0, waterExitLearningPenaltyCache.Length);
-            Array.Clear(waterExitLearningPenaltyEvaluated, 0, waterExitLearningPenaltyEvaluated.Length);
+            waterExitLearningPenaltyCache.Clear();
         }
 
         bool BeginWaterExitSearch(out string reason)
         {
             ResetWaterExitSearch();
-            // Los bloqueos WaterLeap son por búsqueda/ruta. WaterEscape conserva
-            // por separado su rechazo de orilla de 8 s; no convertir un fallo previo
-            // en una prohibición permanente cuando una nueva búsqueda vuelva a empezar.
-            blockedWaterLeapEdges.Clear();
             waterRouteKind = WaterRouteKind.None;
             PrepNav();
             if (!TryFindWaterStartNode(out NodeRec start))
@@ -750,94 +655,29 @@ namespace CompanionsMod
             }
 
             waterExitStart = start;
-            waterExitExpanded = 0;
-            InitializeWaterExitSearchPass(allowWaterLeap: false);
-            reason = "búsqueda-iniciada-prioridad-agua-somera";
-            return true;
-        }
-
-        void InitializeWaterExitSearchPass(bool allowWaterLeap)
-        {
-            waterExitAllowWaterLeap = allowWaterLeap;
-            waterExitPassExpanded = 0;
-            waterExitGoal = null;
-            waterExitFailureReason = null;
-            waterExitOpen.Clear();
-            waterExitNodes.Clear();
-            waterExitEdges.Clear();
-            Array.Clear(waterExitLearningPenaltyCache, 0, waterExitLearningPenaltyCache.Length);
-            Array.Clear(waterExitLearningPenaltyEvaluated, 0, waterExitLearningPenaltyEvaluated.Length);
-
-            if (waterExitStart == null)
-            {
-                waterExitSearchActive = false;
-                waterExitFailureReason = "sin-nodo-inicial-para-la-pasada";
-                return;
-            }
-
-            // La raíz física se conserva entre pasadas, pero sus datos de búsqueda
-            // se reinician; el grafo y el ejecutor siguen siendo los mismos.
-            waterExitStart.Parent = null;
-            waterExitStart.G = 0d;
-            waterExitStart.F = 0d;
-            waterExitStart.Closed = false;
-            waterExitNodes[(waterExitStart.X, waterExitStart.Y, waterExitStart.Z)] = waterExitStart;
-            waterExitOpen.Enqueue(waterExitStart, waterExitStart.F);
+            start.G = 0d;
+            start.F = 0d; // Coste uniforme: la primera orilla extraída es la más barata alcanzable.
+            waterExitNodes[(start.X, start.Y, start.Z)] = start;
+            waterExitOpen.Enqueue(start, start.F);
             waterExitSearchActive = true;
-        }
-
-        bool BeginWaterLeapFallbackPass(string wadeFailureReason)
-        {
-            if (waterExitAllowWaterLeap || waterExitStart == null) return false;
-            InitializeWaterExitSearchPass(allowWaterLeap: true);
-            if (!waterExitSearchActive) return false;
-            LogCd("astar-water-exit-wade-fallback", 2f,
-                "A* no encontró una salida caminable a través de agua de profundidad 1; "
-                + "activo WaterLeap como alternativa segura"
-                + "; motivo=" + (string.IsNullOrEmpty(wadeFailureReason) ? "frontera-Wade-agotada" : wadeFailureReason)
-                + "; expansionesWade=" + waterExitExpanded);
+            reason = "búsqueda-iniciada";
             return true;
         }
 
         void StepWaterExitSearch()
         {
             if (!waterExitSearchActive) return;
-            // La búsqueda consume varios ticks. Si la inercia/corriente desplaza al NPC
-            // a otra columna antes de terminar, no entregar una ruta cuyo nodo inicial
-            // ya no coincide con la posición física: reiniciar desde la columna ocupada.
-            if (waterExitStart != null
-                && ((int)Math.Floor(entity.Pos.X) != waterExitStart.X
-                    || (int)Math.Floor(entity.Pos.Z) != waterExitStart.Z))
-            {
-                int oldX = waterExitStart.X, oldZ = waterExitStart.Z;
-                if (BeginWaterExitSearch(out string restartReason))
-                {
-                    LogCd("astar-water-exit-stale-start", 2f,
-                        "A* reinicia la búsqueda incremental porque el NPC cambió de columna mientras se calculaba"
-                        + "; inicioAnterior=" + oldX + "," + oldZ
-                        + "; inicioFísico=" + (int)Math.Floor(entity.Pos.X) + "," + (int)Math.Floor(entity.Pos.Z));
-                }
-                else
-                {
-                    waterExitSearchActive = false;
-                    waterExitFailureReason = "inicio-acuático-desplazado:" + restartReason;
-                }
-                return;
-            }
-            // Refrescar las cachés locales por tick: el mundo puede cambiar mientras
-            // explora; la ejecución vuelve a validar el paso antes de cualquier impulso.
+            // Refrescar las cachés locales por tick: la búsqueda es incremental y el
+            // mundo puede cambiar mientras explora; la ejecución vuelve a validar el paso.
             PrepNav();
-            int passMaxExpanded = waterExitAllowWaterLeap
-                ? WaterExitMaxExpanded : WaterExitWadeMaxExpanded;
             int budget = WaterExitExpansionsPerTick;
             while (budget-- > 0 && waterExitOpen.Count > 0
-                && waterExitPassExpanded < passMaxExpanded)
+                && waterExitExpanded < WaterExitMaxExpanded)
             {
                 NodeRec current = waterExitOpen.Dequeue();
                 if (current.Closed) continue;
                 current.Closed = true;
                 waterExitExpanded++;
-                waterExitPassExpanded++;
 
                 if (!current.Water)
                 {
@@ -846,72 +686,17 @@ namespace CompanionsMod
                     return;
                 }
 
-                waterExitEdges.Clear();
-                Expand(current, waterExitEdges, null, allowWaterTraversal: true);
-                foreach (Edge edge in waterExitEdges)
-                {
-                    // Primera pasada: se permite nadar desde profundidad >=2 hacia
-                    // columnas conectadas, pero no abandonar directamente con salto.
-                    // La salida debe producirse desde una columna Wade (profundidad 1),
-                    // cuya arista agua-tierra es Walk y pasa por el ejecutor normal.
-                    if (!waterExitAllowWaterLeap && edge.Kind == StepKind.WaterLeap)
-                        continue;
-                    if (Math.Abs(edge.X - waterExitStart.X) > WaterExitSearchRadius
-                        || Math.Abs(edge.Z - waterExitStart.Z) > WaterExitSearchRadius) continue;
-                    if (waterExitNodes.Count >= passMaxExpanded) break;
-
-                    var key = (edge.X, edge.Y, edge.Z);
-                    double nextG = current.G + edge.Cost;
-                    if (waterExitNodes.TryGetValue(key, out NodeRec existing))
-                    {
-                        if (existing.Closed || nextG >= existing.G) continue;
-                        existing.G = nextG;
-                        existing.F = nextG;
-                        existing.Parent = current;
-                        existing.Surface = edge.Surface;
-                        existing.Water = edge.Water;
-                        existing.WaterDepth = edge.WaterDepth;
-                        existing.WaterAscend = edge.WaterAscend;
-                        existing.Kind = edge.Kind;
-                        existing.Door = edge.Door;
-                        existing.Ladder = edge.Ladder;
-                        existing.SurfaceConnector = edge.SurfaceConnector;
-                        waterExitOpen.Enqueue(existing, existing.F);
-                    }
-                    else
-                    {
-                        NodeRec next = new NodeRec
-                        {
-                            X = edge.X, Y = edge.Y, Z = edge.Z, Surface = edge.Surface,
-                            G = nextG, F = nextG, Parent = current, Kind = edge.Kind,
-                            Door = edge.Door, Ladder = edge.Ladder,
-                            SurfaceConnector = edge.SurfaceConnector, Water = edge.Water,
-                            WaterDepth = edge.WaterDepth, WaterAscend = edge.WaterAscend
-                        };
-                        waterExitNodes[key] = next;
-                        waterExitOpen.Enqueue(next, next.F);
-                    }
-                }
+                ExpandWaterExitNode(current);
             }
 
-            if (waterExitOpen.Count == 0 || waterExitPassExpanded >= passMaxExpanded
-                || waterExitNodes.Count >= passMaxExpanded)
+            if (waterExitOpen.Count == 0 || waterExitExpanded >= WaterExitMaxExpanded
+                || waterExitNodes.Count >= WaterExitMaxExpanded)
             {
-                // En el límite de expansiones aún puede existir una salida ya
-                // descubierta. Preferir esa ruta Wade antes de abrir la pasada de salto.
                 waterExitGoal = FindBestReachedWaterShore();
-                if (waterExitGoal != null)
-                {
-                    waterExitSearchActive = false;
-                    return;
-                }
-
-                string passFailureReason = waterExitPassExpanded >= passMaxExpanded
-                    || waterExitNodes.Count >= passMaxExpanded
-                    ? "limite-de-expansiones" : "frontera-acuática-agotada";
-                if (BeginWaterLeapFallbackPass(passFailureReason)) return;
-
-                waterExitFailureReason = passFailureReason;
+                if (waterExitGoal == null)
+                    waterExitFailureReason = waterExitExpanded >= WaterExitMaxExpanded
+                        || waterExitNodes.Count >= WaterExitMaxExpanded
+                        ? "limite-de-expansiones" : "frontera-acuática-agotada";
                 waterExitSearchActive = false;
             }
         }
@@ -961,6 +746,74 @@ namespace CompanionsMod
             return true;
         }
 
+        void ExpandWaterExitNode(NodeRec from)
+        {
+            // Cuatro vecinos cardinales evitan cortar esquinas entre paredes, rocas y
+            // columnas de agua. A* valida las superficies terrestres con TryStand.
+            for (int d = 0; d < WaterExitDirections.Length; d++)
+            {
+                int x = from.X + WaterExitDirections[d].X;
+                int z = from.Z + WaterExitDirections[d].Z;
+                if (Math.Abs(x - waterExitStart.X) > WaterExitSearchRadius
+                    || Math.Abs(z - waterExitStart.Z) > WaterExitSearchRadius) continue;
+                if (waterExitNodes.Count >= WaterExitMaxExpanded) return;
+
+                NodeRec candidate = null;
+                if (TryGetWaterColumn(x, z, from.Surface, 3,
+                    out int topY, out int depth, out double waterFeetY))
+                {
+                    double vertical = Math.Abs(waterFeetY - from.Surface);
+                    if (vertical > 1.05) continue;
+                    candidate = new NodeRec
+                    {
+                        X = x, Y = topY, Z = z, Surface = waterFeetY,
+                        Water = true, WaterDepth = depth, Kind = StepKind.Walk,
+                        WaterAscend = waterFeetY > from.Surface + 0.45
+                    };
+                    double stepCost = depth <= 1 ? 1.0 : 1.25;
+                    stepCost += vertical * 0.35;
+                    if (from.WaterDepth <= 1 && depth >= 2) stepCost += 0.25;
+                    candidate.G = from.G + stepCost
+                        + GetWaterTransitionSearchPenalty(from, candidate);
+                }
+                else if (TryFindWaterShoreStand(x, z, from.Surface, out double landSurface))
+                {
+                    candidate = new NodeRec
+                    {
+                        X = x, Y = (int)Math.Floor(landSurface + 0.001), Z = z,
+                        Surface = landSurface, Water = false, WaterDepth = 0,
+                        WaterAscend = landSurface > from.Surface + 0.45,
+                        Kind = StepKind.Walk
+                    };
+                    candidate.G = from.G + 1.0 + Math.Abs(landSurface - from.Surface) * 0.45
+                        + GetWaterTransitionSearchPenalty(from, candidate);
+                }
+
+                if (candidate == null) continue;
+                var key = (candidate.X, candidate.Y, candidate.Z);
+                if (waterExitNodes.TryGetValue(key, out NodeRec existing))
+                {
+                    if (existing.Closed || candidate.G >= existing.G) continue;
+                    existing.G = candidate.G;
+                    existing.F = candidate.G;
+                    existing.Parent = from;
+                    existing.Surface = candidate.Surface;
+                    existing.Water = candidate.Water;
+                    existing.WaterDepth = candidate.WaterDepth;
+                    existing.WaterAscend = candidate.WaterAscend;
+                    existing.Kind = candidate.Kind;
+                    waterExitOpen.Enqueue(existing, existing.F);
+                }
+                else
+                {
+                    candidate.Parent = from;
+                    candidate.F = candidate.G;
+                    waterExitNodes[key] = candidate;
+                    waterExitOpen.Enqueue(candidate, candidate.F);
+                }
+            }
+        }
+
         bool TryFindWaterStartNode(out NodeRec start)
         {
             // La ruta debe nacer en la misma columna ocupada por el NPC. Elegir una
@@ -982,109 +835,6 @@ namespace CompanionsMod
             return true;
         }
 
-        bool IsShallowWadingContact(float dt)
-        {
-            if (entity?.Pos == null || (!entity.Swimming && !entity.FeetInLiquid))
-            {
-                waterContactDepthProbeTimer = 0f;
-                waterContactDepthSampleValid = false;
-                return false;
-            }
-
-            int x = (int)Math.Floor(entity.Pos.X);
-            int y = (int)Math.Floor(entity.Pos.Y);
-            int z = (int)Math.Floor(entity.Pos.Z);
-            int dimension = entity.Pos.Dimension;
-
-            // Si el seguidor ya está ejecutando una arista acuática, su profundidad
-            // validada por A* es mejor que volver a inspeccionar la columna.
-            if (navAllowWaterTraversal && navigating && path != null
-                && pathIdx >= 0 && pathIdx < path.Count)
-            {
-                PathStep current = path[pathIdx];
-                if (current.Water && current.WaterDepth > 0
-                    && HorizontalDistanceSquared(entity.Pos.XYZ, current.Target) <= 2.25d)
-                {
-                    waterContactDepthSample = current.WaterDepth;
-                    waterContactDepthSampleValid = true;
-                    waterContactSampleX = x;
-                    waterContactSampleY = y;
-                    waterContactSampleZ = z;
-                    waterContactSampleDimension = dimension;
-                    waterContactDepthProbeTimer = 0.35f;
-                    return current.WaterDepth <= 1;
-                }
-            }
-
-            waterContactDepthProbeTimer = Math.Max(0f,
-                waterContactDepthProbeTimer - Math.Max(0f, dt));
-            bool changedCell = x != waterContactSampleX || y != waterContactSampleY
-                || z != waterContactSampleZ || dimension != waterContactSampleDimension;
-            if (!waterContactDepthSampleValid || changedCell || waterContactDepthProbeTimer <= 0f)
-            {
-                PrepNav();
-                if (TryFindWaterStartNode(out NodeRec start))
-                {
-                    waterContactDepthSample = start.WaterDepth;
-                    waterContactDepthSampleValid = true;
-                }
-                else
-                {
-                    waterContactDepthSample = 0;
-                    waterContactDepthSampleValid = false;
-                }
-                waterContactSampleX = x;
-                waterContactSampleY = y;
-                waterContactSampleZ = z;
-                waterContactSampleDimension = dimension;
-                waterContactDepthProbeTimer = 0.35f;
-            }
-
-            return waterContactDepthSampleValid && waterContactDepthSample <= 1;
-        }
-
-        bool IsCachedShallowWadingContact()
-        {
-            if (entity?.Pos == null || (!entity.Swimming && !entity.FeetInLiquid)
-                || !waterContactDepthSampleValid || waterContactDepthSample > 1) return false;
-            return (int)Math.Floor(entity.Pos.X) == waterContactSampleX
-                && (int)Math.Floor(entity.Pos.Y) == waterContactSampleY
-                && (int)Math.Floor(entity.Pos.Z) == waterContactSampleZ
-                && entity.Pos.Dimension == waterContactSampleDimension;
-        }
-
-        bool HasActiveShallowWadingRoute()
-        {
-            // No basta con que el grafo permita agua o con que exista cualquier paso
-            // Wade restante. La excepción pertenece exclusivamente a una aproximación
-            // A* de combate que el seguidor recibió para el mismo objetivo todavía válido.
-            // Así, el contacto superficial no puede secuestrar una ruta de otra tarea,
-            // una retirada médica, una huida o una ruta antigua de otro enemigo.
-            if (!fighting || retreating || fleeing || guardThreatRetreating
-                || !navAllowWaterTraversal || !combatNavigationAllowsWaterTraversal
-                || !navigating || path == null || pathIdx < 0 || pathIdx >= path.Count
-                || navTarget == null || combatNavigationTargetEntityId == 0L
-                || combatNavigationTargetPosition == null || combatNavigationStand == null
-                || combatNavigationTargetEntityId != combatDiagnosticTargetEntityId
-                || navTarget.DistanceTo(combatNavigationStand) > 0.45d
-                || waterEscapeActive || waterEscapeRouteActive || waterExitSearchActive) return false;
-
-            Entity target = sapi?.World?.GetEntityById(combatNavigationTargetEntityId);
-            if (target == null || !target.Alive || !IsHostile(target)
-                || target.Pos.Dimension != entity.Pos.Dimension
-                || combatNavigationTargetPosition.DistanceTo(target.Pos.XYZ)
-                    > CombatActiveMeleeRouteTargetDriftDistance
-                || combatNavigationTargetInWater != IsEntityInSwimmableWater(target)) return false;
-
-            // Una ruta de combate validada conserva prioridad sobre la evacuación cuando
-            // el NPC solo roza agua de profundidad 1. No exigimos que pathIdx ya esté
-            // sobre el waypoint Water: la posición física puede entrar al agua un tick
-            // antes de que el seguidor consuma ese paso, o A* puede haber creado el inicio
-            // como seco por la altura de los pies. La identidad de ruta/objetivo evita
-            // aplicar esta excepción a navegación ordinaria.
-            return true;
-        }
-
         bool TryFindWaterShoreStand(int x, int z, double referenceSurface, out double surface)
         {
             surface = 0d;
@@ -1103,61 +853,6 @@ namespace CompanionsMod
             return best < double.MaxValue;
         }
 
-        void SyncWaterAnimationWithPhysics()
-        {
-            // En algunas posiciones el motor puede conservar Swimming un tick aunque
-            // la columna solo tenga una celda de agua. Si A* ya confirmó profundidad 1,
-            // prevalece Wade: caminar y no conservar la pose swim.
-            bool actuallySwimming = entity?.Swimming == true && !IsCachedShallowWadingContact();
-            swimming = actuallySwimming;
-            if (actuallySwimming)
-            {
-                if (!swimAnimOn) StartWalkAnim("swim");
-            }
-            else if (swimAnimOn)
-            {
-                swimAnimOn = false;
-                StopAnim("swim");
-            }
-        }
-
-        static bool IsSwimmableWaterBlock(Block block)
-        {
-            if (block == null || !block.IsLiquid()) return false;
-            string path = block.Code?.Path ?? string.Empty;
-            return path.IndexOf("water", StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
-        bool IsEntityInSwimmableWater(Entity target)
-        {
-            if (target?.Pos == null || sapi?.World?.BlockAccessor == null) return false;
-            int x = (int)Math.Floor(target.Pos.X);
-            int z = (int)Math.Floor(target.Pos.Z);
-            Cuboidf selection = target.SelectionBox;
-            int firstY = (int)Math.Floor(target.Pos.Y + selection.Y1 + 0.02d);
-            double bodyHeight = Math.Max(0.8d, Math.Min(2.2d, selection.Y2 - selection.Y1));
-            int lastY = firstY + Math.Max(1, (int)Math.Ceiling(bodyHeight));
-            bool agentInWater = target is EntityAgent agent && (agent.Swimming || agent.FeetInLiquid);
-            // El origen de algunas entidades flota una fracción sobre sus pies. Solo
-            // ampliar una celda hacia abajo cuando el estado físico confirma natación;
-            // no clasificar como acuático a cualquier mob parado junto a una orilla.
-            int scanFirstY = agentInWater ? firstY - 1 : firstY;
-            for (int y = scanFirstY; y <= lastY; y++)
-            {
-                Block block = sapi.World.BlockAccessor.GetBlock(new BlockPos(x, y, z, target.Pos.Dimension));
-                if (IsSwimmableWaterBlock(block)) return true;
-            }
-
-            // Algunas entidades nadadoras mantienen los pies ligeramente por encima
-            // de la lámina de agua. Confirmar además que su propia columna contiene agua.
-            if (agentInWater)
-            {
-                if (TryGetWaterColumn(x, z, target.Pos.Y + 0.5d, 5,
-                    out _, out _, out _)) return true;
-            }
-            return false;
-        }
-
         bool TryGetWaterColumn(int x, int z, double referenceSurface, int verticalSearch,
             out int topY, out int depth, out double feetY)
         {
@@ -1172,14 +867,14 @@ namespace CompanionsMod
             for (int y = centerY + range; y >= centerY - range; y--)
             {
                 if (!IsCellLoaded(x, y, z) || !IsCellLoaded(x, y + 1, z)) continue;
-                if (!IsSwimmableWaterBlock(Bk(x, y, z))
-                    || IsSwimmableWaterBlock(Bk(x, y + 1, z))) continue;
+                if (KindAt(Bk(x, y, z), x, y, z) != BKind.Liquid
+                    || KindAt(Bk(x, y + 1, z), x, y + 1, z) == BKind.Liquid) continue;
 
                 int columnDepth = 0;
                 for (int down = 0; down < 16 && y - down > 0; down++)
                 {
                     if (!IsCellLoaded(x, y - down, z)
-                        || !IsSwimmableWaterBlock(Bk(x, y - down, z))) break;
+                        || KindAt(Bk(x, y - down, z), x, y - down, z) != BKind.Liquid) break;
                     columnDepth++;
                 }
                 if (columnDepth <= 0) continue;
@@ -1203,11 +898,7 @@ namespace CompanionsMod
             {
                 if (!IsCellLoaded(x, y, z)) return false;
                 Block block = Bk(x, y, z);
-                if (block != null && block.IsLiquid())
-                {
-                    if (IsSwimmableWaterBlock(block)) continue;
-                    return false;
-                }
+                if (KindAt(block, x, y, z) == BKind.Liquid) continue;
                 BlockPos door = null;
                 if (!BodyFree(block, x, y, z, ref door) || door != null) return false;
             }
@@ -1243,20 +934,8 @@ namespace CompanionsMod
 
         void OnNavFail(string why)
         {
-            ClearCombatNavigationOwnership();
             if (waterEscapeRouteActive)
             {
-                if (path != null && pathIdx >= 0 && pathIdx < path.Count
-                    && path[pathIdx].WaterShoreExit && path[pathIdx].Target != null)
-                {
-                    waterExitRejectedShoreX = (int)Math.Floor(path[pathIdx].Target.X);
-                    waterExitRejectedShoreZ = (int)Math.Floor(path[pathIdx].Target.Z);
-                    waterExitRejectedShoreUntilMs = (sapi?.World?.ElapsedMilliseconds ?? 0L) + 8000L;
-                    LogCd("astar-water-shore-reject", 3f,
-                        "la última orilla planificada no dio avance físico; la omito temporalmente "
-                        + "para que el mismo A* pruebe otra salida; celda="
-                        + waterExitRejectedShoreX + "," + waterExitRejectedShoreZ);
-                }
                 ReportNavigationLearningFailure(pathIdx,
                     IsDecisionLearningPathContextLoaded(pathIdx)
                         ? DecisionLearningOutcome.ExecutionFailure
@@ -1265,7 +944,6 @@ namespace CompanionsMod
                     "A* acuático no pudo ejecutar el paso; conservaré WaterEscape y recalcularé desde la posición física"
                     + "; causa=" + why + "; pos=" + entity.Pos.XYZ);
                 waterEscapeRouteActive = false;
-                navAllowWaterTraversal = false;
                 waterEscapeRetryTimer = ScheduleWaterExitRetry();
                 waterRouteKind = WaterRouteKind.None;
                 waterAscendPulseCooldown = 0f;
@@ -1293,19 +971,33 @@ namespace CompanionsMod
                 long targetId = combatDiagnosticTargetEntityId;
                 Entity failedTarget = sapi?.World?.GetEntityById(targetId);
                 BlockPos guardCenter = IsGuardCombatNavigation() && !IsGuardSkinExcursionActive()
-                    ? PatrolCenter() : null;
-                combatPathCache.TryGetValue(targetId, out CombatPathCacheEntry previousFailure);
-                int failureCount = previousFailure.FailureCount + 1;
+                    ? (combatNavigationGuardContextKnown
+                        ? combatNavigationGuardCenter?.Copy() : PatrolCenter())
+                    : null;
+                Vec3d localCenter = combatNavigationLocalContextKnown
+                    ? combatNavigationLocalCenter?.Clone() : null;
+                double localRadius = localCenter != null ? combatNavigationLocalRadius : 0d;
+                bool sameFailureContext = combatPathCache.TryGetValue(targetId,
+                    out CombatPathCacheEntry previousFailure)
+                    && !previousFailure.Safe
+                    && CombatPathContextMatches(previousFailure, guardCenter, localCenter, localRadius);
+                int failureCount = sameFailureContext
+                    ? Math.Max(1, previousFailure.FailureCount + 1) : 1;
                 combatPathCache[targetId] = new CombatPathCacheEntry
                 {
                     Safe = false,
                     TargetPosition = failedTarget == null ? null : failedTarget.Pos.XYZ.Clone(),
-                    TargetInWater = failedTarget != null && IsEntityInSwimmableWater(failedTarget),
+                    SearchOrigin = entity?.Pos?.XYZ?.Clone(),
                     RadiusConstrained = guardCenter != null,
                     RadiusCenterX = guardCenter?.X ?? 0,
                     RadiusCenterY = guardCenter?.Y ?? 0,
                     RadiusCenterZ = guardCenter?.Z ?? 0,
                     GuardRadius = guardCenter != null ? comp.GuardianRadius : 0f,
+                    LocalRadiusConstrained = localCenter != null && localRadius > 0d,
+                    LocalCenterX = localCenter?.X ?? 0d,
+                    LocalCenterY = localCenter?.Y ?? 0d,
+                    LocalCenterZ = localCenter?.Z ?? 0d,
+                    LocalRadius = localRadius,
                     FailureCount = failureCount,
                     RetryAtMs = (sapi?.World?.ElapsedMilliseconds ?? 0L) + Math.Min(10000L, 1800L * failureCount)
                 };
@@ -1316,8 +1008,6 @@ namespace CompanionsMod
                     "la trayectoria dejó de avanzar; suspendo brevemente este objetivo y buscaré otra amenaza accesible");
             }
             navigating = false;
-            navAllowWaterTraversal = false;
-            waterAscendPulseCooldown = 0f;
             ClearPathState();
             tai.PathTraverser.Stop();
             StopWalkAnim();
@@ -1348,11 +1038,6 @@ namespace CompanionsMod
             leapJumped = false;
             leapLeftGround = false;
             leapAlignCommanded = false;
-            waterLeapInProgress = false;
-            waterLeapSurfaceNoProgress = 0f;
-            waterLeapSurfaceLastY = 0d;
-            waterLeapAlignNoProgress = 0f;
-            waterLeapAlignLastDistance = double.PositiveInfinity;
             leapPhase = NavLeapPhase.None;
             leapTimer = 0f;
             leapDirectionUnitX = leapDirectionUnitZ = leapLaunchSpeed = leapFlightSeconds = 0.0;
@@ -1432,9 +1117,6 @@ namespace CompanionsMod
                     "A* alcanzó la orilla planificada; verifico que el cuerpo quede realmente fuera del agua");
             }
             navigating = false;
-            navAllowWaterTraversal = false;
-            ClearCombatNavigationOwnership();
-            waterAscendPulseCooldown = 0f;
             ClearStartNodeRetry();
             ClearPathState();
             tai.PathTraverser.Stop();
@@ -1469,7 +1151,7 @@ namespace CompanionsMod
                 goalTolerance, MaxExpand, stats,
                 requireDifferentStartNodeAsGoal: IsGuardExplorationNavigation()
                     || IsGuardCombatNavigation() || IsGuardSkinNavigation() || followDiagnostic,
-                nodeFilter: combatRadiusFilter, allowWaterTraversal: navAllowWaterTraversal);
+                nodeFilter: combatRadiusFilter);
             if (steps == null)
             {
                 // También se aprende de una búsqueda A* que agotó la frontera antes
@@ -1555,17 +1237,7 @@ namespace CompanionsMod
             Log("recalculo la ruta (" + why + ")");
             tai.PathTraverser.Stop();
             ClearPathState();
-            if (!PlanPath(why))
-            {
-                OnNavFail("sin ruta tras recalcular");
-                return;
-            }
-
-            // Replan usa el mismo destino y el mismo dueño táctico que la ruta previa.
-            // Actualizar aquí la huella de pasos mantiene correcto el diagnóstico de
-            // aristas acuáticas si el nuevo recorrido mixto cambia respecto al anterior.
-            if (combatNavigationTargetEntityId != 0L)
-                MarkCombatNavigationOwnership(combatNavigationTargetEntityId, navAllowWaterTraversal);
+            if (!PlanPath(why)) OnNavFail("sin ruta tras recalcular");
         }
 
         void FollowPath(float dt)
@@ -1592,7 +1264,6 @@ namespace CompanionsMod
             }
 
             if (st.Kind == StepKind.ClimbUp || st.Kind == StepKind.ClimbDown) DoClimb(st, dt);
-            else if (st.Kind == StepKind.WaterLeap) DoWaterLeapStep(st, dt);
             else if (st.Kind == StepKind.Leap) DoLeapStep(st, dt);
             else DoWalkStep(st, dt);
         }
@@ -1613,8 +1284,7 @@ namespace CompanionsMod
 
         bool NextPathStepIsLeap()
         {
-            return path != null && pathIdx + 1 < path.Count
-                && (path[pathIdx + 1].Kind == StepKind.Leap || path[pathIdx + 1].Kind == StepKind.WaterLeap);
+            return path != null && pathIdx + 1 < path.Count && path[pathIdx + 1].Kind == StepKind.Leap;
         }
 
         void IssueWalk(PathStep st)
@@ -1632,27 +1302,16 @@ namespace CompanionsMod
                 : (st.Kind == StepKind.Door || st.Precise || NextPathStepIsLeap() ? 0.06f : 0.25f);
             if (!descending && IsGuardCombatNavigation() && path != null && pathIdx == path.Count - 1)
                 stopDistance = Math.Min(stopDistance, Math.Max(0.08f, navStop));
-            bool bodyStillInWater = navAllowWaterTraversal && (entity.Swimming || entity.FeetInLiquid);
-            bool shallowWadeStep = (st.Water && st.WaterDepth <= 1)
-                || (st.WaterTransition && st.WaterFromDepth <= 1
-                    && (!st.Water || st.WaterDepth <= 1))
-                || (bodyStillInWater && IsCachedShallowWadingContact());
-            float stepSpeed = shallowWadeStep ? navSpeed
-                : (st.Water || st.WaterTransition || bodyStillInWater)
-                    ? Math.Min(navSpeed, 0.04f) : navSpeed;
-            tai.PathTraverser.WalkTowards(st.Target, stepSpeed, stopDistance,
+            tai.PathTraverser.WalkTowards(st.Target, navSpeed, stopDistance,
                 () => { }, () => { stepStuck = true; });
         }
 
         void DoWalkStep(PathStep st, float dt)
         {
             Vec3d p = entity.Pos.XYZ;
-            if (st.Water || st.WaterTransition || waterEscapeRouteActive || navAllowWaterTraversal)
-                SyncWaterAnimationWithPhysics();
             // Profundidad describe la columna, no la orden de ascenso. Solo el
             // cambio vertical observado por la ruta puede activar los pulsos de Jump.
-            bool waterAscentStep = st.WaterAscend
-                || (waterEscapeRouteActive && st.WaterShoreExit && st.Target.Y > p.Y + 0.45d);
+            bool waterAscentStep = st.WaterAscend;
 
             if (!stepStarted)
             {
@@ -1662,19 +1321,26 @@ namespace CompanionsMod
                 stepWalkJumpRetried = false;
                 stepNoProgress = 0;
                 stepProg = 0;
-                bool waterMovementStep = st.Water || st.WaterTransition || waterEscapeRouteActive
-                    || (navAllowWaterTraversal && (entity.Swimming || entity.FeetInLiquid));
-                stepProgDistance = waterMovementStep
+                stepProgDistance = waterEscapeRouteActive
                     ? Math.Sqrt(Math.Pow(st.Target.X - p.X, 2) + Math.Pow(st.Target.Z - p.Z, 2))
                     : GuardNavStepDistance(st);
                 stepProgPos = p;
-                if (st.Water || st.WaterTransition || waterEscapeActive || navAllowWaterTraversal)
+                if (st.Water)
                 {
-                    // Wade de profundidad 1 se ejecuta como caminar. La pose swim solo
-                    // aparece cuando el estado físico confirma natación real; FeetInLiquid
-                    // por sí solo no debe dejar una animación persistente.
-                    SyncWaterAnimationWithPhysics();
-                    if (!swimming) StartWalkAnim(navSpeed >= 0.045f ? "sprint" : "walk");
+                    swimming = true;
+                    if (!swimAnimOn) StartWalkAnim("swim");
+                }
+                else if (waterEscapeActive && swimming)
+                {
+                    // Conservar la animación acuática durante el paso de transición:
+                    // el waypoint ya puede estar en tierra mientras el cuerpo sigue mojado.
+                    if (!entity.Swimming && !entity.FeetInLiquid)
+                    {
+                        swimming = false;
+                        if (swimAnimOn) { swimAnimOn = false; StopAnim("swim"); }
+                        StartWalkAnim(navSpeed >= 0.045f ? "sprint" : "walk");
+                    }
+                    else if (!swimAnimOn) StartWalkAnim("swim");
                 }
                 else StartWalkAnim(navSpeed >= 0.045f ? "sprint" : "walk");
 
@@ -1696,7 +1362,7 @@ namespace CompanionsMod
                 else IssueWalk(st);
             }
 
-            if ((waterEscapeRouteActive || st.Water || st.WaterTransition || navAllowWaterTraversal) && waterAscentStep)
+            if (waterEscapeRouteActive && waterAscentStep)
             {
                 waterAscendPulseCooldown = Math.Max(0f, waterAscendPulseCooldown - Math.Max(0f, dt));
                 if (st.Target.Y > entity.Pos.Y + 0.50
@@ -1705,10 +1371,6 @@ namespace CompanionsMod
                     SetJump(true);
                     jumpTimer = 0.24f;
                     waterAscendPulseCooldown = 0.72f;
-                    if (waterEscapeRouteActive && st.WaterShoreExit)
-                        LogCd("astar-water-shore-ascent", 2f,
-                            "impulso de ascenso hacia una orilla elevada; desdeY="
-                            + entity.Pos.Y.ToString("0.00") + "; destinoY=" + st.Target.Y.ToString("0.00"));
                 }
                 else if (st.Target.Y <= entity.Pos.Y + 0.35)
                 {
@@ -1772,8 +1434,8 @@ namespace CompanionsMod
             // cannot climb a full block by itself, so issue one short jump as the
             // combat follower reaches the edge. TryStand rechecks headroom and excludes
             // doors/ladders; this applies only while an active fight owns navigation.
-            if (fighting && !st.Water && !st.WaterTransition
-                && !stepJumpTriggered && st.Kind == StepKind.Walk && d <= 1.35)
+            if (fighting && !st.Water && !stepJumpTriggered && st.Kind == StepKind.Walk
+                && d <= 1.35)
             {
                 if (TryStand((int)Math.Floor(st.Target.X), (int)Math.Floor(st.Target.Y + 0.05),
                     (int)Math.Floor(st.Target.Z), out double targetSurface,
@@ -1797,9 +1459,7 @@ namespace CompanionsMod
             if (stepProg >= 0.8f)
             {
                 bool guardCombatTracking = IsGuardCombatNavigation();
-                bool waterRouteTracking = waterEscapeRouteActive || st.Water
-                    || (st.WaterTransition && (entity.Swimming || entity.FeetInLiquid))
-                    || (navAllowWaterTraversal && (entity.Swimming || entity.FeetInLiquid));
+                bool waterRouteTracking = waterEscapeRouteActive;
                 bool physicallyStationary = stepProgPos != null && (waterRouteTracking
                     ? HorizontalDistanceSquared(p, stepProgPos) < (0.12d * 0.12d)
                     : p.DistanceTo(stepProgPos) < 0.12d);
@@ -1840,7 +1500,7 @@ namespace CompanionsMod
                 stepProgPos = p;
                 stepProg = 0;
                 if (physicallyStationary && stepNoProgress >= 0.8f
-                    && !waterRouteTracking && !st.Water && !st.WaterTransition
+                    && !waterEscapeRouteActive && !st.Water
                     && st.Kind == StepKind.Walk && !stepWalkJumpRetried)
                 {
                     // Un solo impulso de recuperación por waypoint plano. Si no funciona,
@@ -1859,8 +1519,7 @@ namespace CompanionsMod
                 double ddx = st.Target.X - p.X, ddz = st.Target.Z - p.Z;
                 double dist = Math.Sqrt(ddx * ddx + ddz * ddz);
 
-                float noProgressLimit = waterRouteTracking ? 3.2f
-                    : (IsGuardCombatNavigation() ? 1.8f : 2.4f);
+                float noProgressLimit = IsGuardCombatNavigation() ? 1.8f : 2.4f;
                 if (stepNoProgress >= noProgressLimit || stepStuck)
                 {
                     if (st.Kind == StepKind.Door && st.Door != null && SetDoorState(st.Door, true))
@@ -2019,360 +1678,6 @@ namespace CompanionsMod
             }
         }
 
-        bool TryValidateWaterLeapStep(PathStep st, Vec3d start, out string reason,
-            bool validateTrajectory = true, bool allowLaunchAlignment = false)
-        {
-            reason = null;
-            if (st.Target == null || st.WaterFromPosition == null || !st.WaterShoreExit
-                || st.WaterFromDepth < 2)
-            {
-                reason = "la transición no tiene una columna profunda de origen y una orilla identificada";
-                return false;
-            }
-
-            PrepNav();
-            int sx = (int)Math.Floor(st.WaterFromPosition.X);
-            int sz = (int)Math.Floor(st.WaterFromPosition.Z);
-            int cx = (int)Math.Floor(start.X);
-            int cz = (int)Math.Floor(start.Z);
-            double sourceDistanceSquared = HorizontalDistanceSquared(start, st.WaterFromPosition);
-            if (allowLaunchAlignment)
-            {
-                // La búsqueda de WaterEscape puede durar varios ticks y el NPC puede
-                // derivar a la columna cardinal contigua antes de recibir la ruta. Solo
-                // se permite volver al origen desde esa columna de agua conectada; nunca
-                // se acepta una posición diagonal/lejana ni se lanza desde ella.
-                int cellDistance = Math.Abs(cx - sx) + Math.Abs(cz - sz);
-                if (cellDistance > 1 || sourceDistanceSquared > 1.15d * 1.15d)
-                {
-                    reason = "la posición física quedó fuera del entorno inmediato de la columna de despegue";
-                    return false;
-                }
-                if (cellDistance == 1)
-                {
-                    if (!TryGetWaterColumn(cx, cz, start.Y + 0.5d, 8,
-                        out _, out int adjacentDepth, out double adjacentSurface)
-                        || adjacentDepth < 1
-                        || Math.Abs(adjacentSurface - st.WaterFromPosition.Y) > 1.05d)
-                    {
-                        reason = "la columna vecina no forma una conexión acuática válida con el origen";
-                        return false;
-                    }
-                }
-            }
-            else if (cx != sx || cz != sz || sourceDistanceSquared > 0.12d * 0.12d)
-            {
-                reason = "el NPC aún no está centrado en la columna acuática de despegue";
-                return false;
-            }
-
-            if (!TryGetWaterColumn(sx, sz, start.Y + 0.5d, 8,
-                out _, out int currentDepth, out double currentWaterSurface) || currentDepth < 2)
-            {
-                reason = "la columna de agua profunda dejó de existir";
-                return false;
-            }
-            if (Math.Abs(currentWaterSurface - st.WaterFromPosition.Y) > 0.20d)
-            {
-                reason = "la superficie encontrada ya no coincide con la columna de origen de la ruta";
-                return false;
-            }
-            bool currentCellWater = IsSwimmableWaterBlock(Bk(
-                cx, (int)Math.Floor(start.Y + 0.15d), cz))
-                || entity.Swimming || entity.FeetInLiquid;
-            if (!currentCellWater)
-            {
-                reason = "el estado físico ya no confirma natación o contacto con agua";
-                return false;
-            }
-
-            int tx = (int)Math.Floor(st.Target.X);
-            int ty = (int)Math.Floor(st.Target.Y + 0.001d);
-            int tz = (int)Math.Floor(st.Target.Z);
-            if (!TryStand(tx, ty, tz, out double landingSurface, out BlockPos door, out bool ladder)
-                || door != null || ladder || Math.Abs(landingSurface - st.Target.Y) > 0.15d)
-            {
-                reason = "la orilla dejó de ofrecer una plataforma seca y apoyada";
-                return false;
-            }
-            // La transición se valida con respecto a la superficie de la columna,
-            // no a los pies actuales: el NPC puede iniciar el paso varios bloques
-            // por debajo y primero debe poder ascender hasta la lámina del agua.
-            double shoreHeightFromSurface = landingSurface - currentWaterSurface;
-            if (Math.Abs(shoreHeightFromSurface) > 1.15d)
-            {
-                reason = "el desnivel entre la superficie del agua y la orilla supera el límite validado";
-                return false;
-            }
-
-            double horizontal = Math.Sqrt((st.Target.X - start.X) * (st.Target.X - start.X)
-                + (st.Target.Z - start.Z) * (st.Target.Z - start.Z));
-            if (horizontal < 0.45d || horizontal > LeapMaxDistanceBlocks + 0.15d)
-            {
-                reason = "la distancia horizontal desde la columna acuática queda fuera del alcance de salida";
-                return false;
-            }
-
-            if (validateTrajectory && !IsLeapTrajectoryClear(start, st.Target, out string trajectoryReason,
-                allowWaterCells: true, minimumDistance: 0.45d, waterLaunch: true))
-            {
-                reason = "la trayectoria del salto acuático no está despejada: " + trajectoryReason;
-                return false;
-            }
-            return true;
-        }
-
-        bool StartWaterLeapFlight(PathStep st)
-        {
-            Vec3d actualStart = entity.Pos.XYZ.Clone();
-            if (!TryValidateWaterLeapStep(st, actualStart, out string validationReason, validateTrajectory: true))
-            {
-                RejectLeapAndReplan(st, "la salida acuática cambió antes del impulso: " + validationReason);
-                return false;
-            }
-
-            FaceLeapTowards(st.Target.X, st.Target.Z);
-            SetLeapMovementControls(false);
-            SetJump(false);
-            jumpTimer = 0f;
-            if (!ApplyLeap3DImpulse(st, actualStart, out string impulseReason, waterLaunch: true))
-            {
-                RejectLeapAndReplan(st, "no pude aplicar el impulso desde el agua: " + impulseReason);
-                return false;
-            }
-
-            leapJumped = true;
-            // No existe una plataforma de despegue: la salida empieza desde la columna
-            // de agua y el ejecutor mantiene el vector horizontal hasta confirmar tierra.
-            leapLeftGround = true;
-            leapPhase = NavLeapPhase.Airborne;
-            leapTimer = 0f;
-            Log("A* ejecuta WaterLeap desde natación profunda: distancia="
-                + Math.Sqrt(HorizontalDistanceSquared(actualStart, st.Target)).ToString("0.00")
-                + "; velocidadXYZ=" + entity.Pos.Motion
-                + "; salida=" + actualStart + "; aterrizaje=" + st.Target);
-            return true;
-        }
-
-        void DoWaterLeapStep(PathStep st, float dt)
-        {
-            Vec3d p = entity.Pos.XYZ;
-            if (!stepStarted)
-            {
-                if (!TryValidateWaterLeapStep(st, p, out string invalidReason,
-                    validateTrajectory: false, allowLaunchAlignment: true))
-                {
-                    RejectLeapAndReplan(st, "A* invalidó la salida acuática antes de alinearse: " + invalidReason);
-                    return;
-                }
-
-                stepStarted = true;
-                stepStuck = false;
-                leapJumped = false;
-                leapLeftGround = false;
-                leapAlignCommanded = false;
-                leapTimer = 0f;
-                waterLeapAlignNoProgress = 0f;
-                waterLeapAlignLastDistance = Math.Sqrt(HorizontalDistanceSquared(p, st.WaterFromPosition));
-                waterLeapSurfaceLastY = p.Y;
-                waterLeapSurfaceNoProgress = 0f;
-                // No detener el seguidor aquí: primero debe llevar al NPC al centro
-                // exacto de la columna que A* usó para validar la trayectoria.
-                leapPhase = NavLeapPhase.AlignWaterLaunch;
-                StartWalkAnim("swim");
-                Log("A* prepara WaterLeap y alinea el despegue: superficie=" + st.WaterFromPosition
-                    + "; profundidad=" + st.WaterFromDepth + "; posición=" + p
-                    + "; orilla=" + st.Target);
-            }
-
-            if (leapPhase == NavLeapPhase.AlignWaterLaunch)
-            {
-                leapTimer += dt;
-                p = entity.Pos.XYZ;
-                if (!TryValidateWaterLeapStep(st, p, out string alignReason,
-                    validateTrajectory: false, allowLaunchAlignment: true))
-                {
-                    RejectLeapAndReplan(st, "perdí la conexión acuática mientras alineaba el despegue: " + alignReason);
-                    return;
-                }
-
-                double alignDistance = Math.Sqrt(HorizontalDistanceSquared(p, st.WaterFromPosition));
-                if (alignDistance <= WaterLeapLaunchCenterTolerance)
-                {
-                    tai.PathTraverser.Stop();
-                    leapAlignCommanded = false;
-                    stepStuck = false;
-                    waterLeapAlignNoProgress = 0f;
-                    waterLeapAlignLastDistance = double.PositiveInfinity;
-                    leapTimer = 0f;
-                    if (p.Y < st.WaterFromPosition.Y - 0.30d)
-                    {
-                        leapPhase = NavLeapPhase.AlignWaterSurface;
-                        waterLeapSurfaceLastY = p.Y;
-                        waterLeapSurfaceNoProgress = 0f;
-                        waterAscendPulseCooldown = 0f;
-                        Log("A* centró WaterLeap en su columna de origen; ahora asciende verticalmente hasta la superficie");
-                    }
-                    else
-                    {
-                        leapPhase = NavLeapPhase.None;
-                        StartWaterLeapFlight(st);
-                    }
-                    return;
-                }
-
-                if (alignDistance + 0.025d < waterLeapAlignLastDistance)
-                {
-                    waterLeapAlignLastDistance = alignDistance;
-                    waterLeapAlignNoProgress = 0f;
-                }
-                else waterLeapAlignNoProgress += dt;
-
-                if (stepStuck || waterLeapAlignNoProgress >= 1.20f || leapTimer >= 3.0f)
-                {
-                    tai.PathTraverser.Stop();
-                    RejectLeapAndReplan(st, "no pude centrar al NPC en la columna segura de despegue; distancia="
-                        + alignDistance.ToString("0.00"));
-                    return;
-                }
-
-                if (!leapAlignCommanded)
-                {
-                    FaceTowards(st.WaterFromPosition.X, st.WaterFromPosition.Z);
-                    Vec3d horizontalLaunchTarget = new Vec3d(
-                        st.WaterFromPosition.X, p.Y, st.WaterFromPosition.Z);
-                    tai.PathTraverser.WalkTowards(horizontalLaunchTarget,
-                        Math.Min(navSpeed, 0.04f), 0.025f,
-                        () => { }, () => { stepStuck = true; });
-                    leapAlignCommanded = true;
-                }
-                return;
-            }
-
-            if (leapPhase == NavLeapPhase.AlignWaterSurface)
-            {
-                leapTimer += dt;
-                p = entity.Pos.XYZ;
-                // Los pulsos de ascenso no deben empujar al NPC hacia la orilla antes
-                // del impulso. Si deriva del centro, volver a la fase horizontal acotada.
-                double centerDistanceSquared = HorizontalDistanceSquared(p, st.WaterFromPosition);
-                if (centerDistanceSquared > 0.10d * 0.10d)
-                {
-                    if (!TryValidateWaterLeapStep(st, p, out string driftReason,
-                        validateTrajectory: false, allowLaunchAlignment: true))
-                    {
-                        RejectLeapAndReplan(st, "perdí la columna mientras ascendía hacia la superficie: " + driftReason);
-                        return;
-                    }
-                    leapPhase = NavLeapPhase.AlignWaterLaunch;
-                    leapTimer = 0f;
-                    leapAlignCommanded = false;
-                    stepStuck = false;
-                    waterLeapAlignNoProgress = 0f;
-                    waterLeapAlignLastDistance = Math.Sqrt(centerDistanceSquared);
-                    waterAscendPulseCooldown = 0f;
-                    SetJump(false);
-                    jumpTimer = 0f;
-                    return;
-                }
-
-                if (!TryValidateWaterLeapStep(st, p, out string surfaceReason, validateTrajectory: false))
-                {
-                    RejectLeapAndReplan(st, "perdí la columna mientras ascendía hacia la superficie: " + surfaceReason);
-                    return;
-                }
-
-                if (p.Y >= st.WaterFromPosition.Y - 0.15d)
-                {
-                    leapPhase = NavLeapPhase.None;
-                    StartWaterLeapFlight(st);
-                    return;
-                }
-
-                waterLeapSurfaceNoProgress += dt;
-                if (p.Y >= waterLeapSurfaceLastY + 0.10d)
-                {
-                    waterLeapSurfaceLastY = p.Y;
-                    waterLeapSurfaceNoProgress = 0f;
-                }
-                waterAscendPulseCooldown = Math.Max(0f, waterAscendPulseCooldown - Math.Max(0f, dt));
-                if (waterAscendPulseCooldown <= 0f && jumpTimer <= 0f)
-                {
-                    // Orientación neutra sobre el centro de la columna: el salto de
-                    // ascenso no debe introducir velocidad horizontal hacia la orilla.
-                    FaceTowards(st.WaterFromPosition.X, st.WaterFromPosition.Z);
-                    SetJump(true);
-                    jumpTimer = 0.20f;
-                    waterAscendPulseCooldown = 0.42f;
-                }
-                if (waterLeapSurfaceNoProgress >= 1.35f || leapTimer >= 3.0f)
-                    RejectLeapAndReplan(st, "no pude alcanzar la superficie para ejecutar el salto horizontal");
-                return;
-            }
-
-            if (leapPhase == NavLeapPhase.None)
-            {
-                // Ya centrado, puede ascender si todavía está demasiado sumergido.
-                if (p.Y < st.WaterFromPosition.Y - 0.30d)
-                {
-                    leapPhase = NavLeapPhase.AlignWaterSurface;
-                    leapTimer = 0f;
-                    waterLeapSurfaceLastY = p.Y;
-                    waterLeapSurfaceNoProgress = 0f;
-                    waterAscendPulseCooldown = 0f;
-                    return;
-                }
-                StartWaterLeapFlight(st);
-                return;
-            }
-
-            if (leapPhase != NavLeapPhase.Airborne) return;
-            leapTimer += dt;
-            FaceLeapTowards(st.Target.X, st.Target.Z);
-            bool stillInWater = entity.Swimming || entity.FeetInLiquid;
-            if (!entity.OnGround || stillInWater)
-            {
-                MaintainLeapHorizontalVelocity(st, p);
-                if (leapTimer > 2.6f)
-                    RejectLeapAndReplan(st, "no confirmé un aterrizaje seco después del impulso acuático; pos=" + entity.Pos.XYZ);
-                return;
-            }
-
-            if (leapTimer < 0.08f) return;
-            StopLeapHorizontalMotion();
-            SetJump(false);
-            jumpTimer = 0f;
-            if (!TryConfirmLeapLanding(st))
-            {
-                RejectLeapAndReplan(st, "el impulso acuático terminó fuera de la plataforma segura; pos=" + entity.Pos.XYZ);
-                return;
-            }
-
-            SetLeapMovementControls(false);
-            tai.PathTraverser.Stop();
-            Log("A* confirmó WaterLeap y aterrizaje seco en una superficie apoyada: " + st.Target);
-            ReportNavigationLearningStepSuccess(pathIdx);
-            pathIdx++;
-            stepStarted = false;
-            stepStuck = false;
-            stepJumpTriggered = false;
-            stepWalkJumpRetried = false;
-            leapJumped = false;
-            leapLeftGround = false;
-            leapAlignCommanded = false;
-            waterLeapInProgress = false;
-            leapPhase = NavLeapPhase.None;
-            leapTimer = 0f;
-            waterLeapSurfaceNoProgress = 0f;
-            waterLeapSurfaceLastY = 0d;
-            waterLeapAlignNoProgress = 0f;
-            waterLeapAlignLastDistance = double.PositiveInfinity;
-            waterAscendPulseCooldown = 0f;
-            leapDirectionUnitX = leapDirectionUnitZ = leapLaunchSpeed = leapFlightSeconds = 0.0;
-            leapPhysicsFrameTime = leapAirDragRetention = leapGroundDragRetention = 0.0;
-            if (pathIdx >= path.Count) FinishNav();
-        }
-
         void FaceLeapTowards(double x, double z)
         {
             float yaw = (float)Math.Atan2(x - entity.Pos.X, z - entity.Pos.Z);
@@ -2380,7 +1685,7 @@ namespace CompanionsMod
             if (entity is EntityAgent agent) agent.BodyYaw = yaw;
         }
 
-        bool ApplyLeap3DImpulse(PathStep st, Vec3d actualStart, out string reason, bool waterLaunch = false)
+        bool ApplyLeap3DImpulse(PathStep st, Vec3d actualStart, out string reason)
         {
             reason = null;
             if (st.Target == null || actualStart == null)
@@ -2393,8 +1698,7 @@ namespace CompanionsMod
             double dz = st.Target.Z - actualStart.Z;
             double distance = Math.Sqrt(dx * dx + dz * dz);
             double heightDiff = st.Target.Y - actualStart.Y;
-            double minimumHorizontalDistance = waterLaunch ? 0.45d : 1.5d;
-            if (distance < minimumHorizontalDistance || distance > LeapMaxDistanceBlocks + 0.15)
+            if (distance < 1.5 || distance > LeapMaxDistanceBlocks + 0.15)
             {
                 reason = "la distancia horizontal real está fuera del alcance validado";
                 return false;
@@ -2418,8 +1722,7 @@ namespace CompanionsMod
                 airDrag = 1.0 - (1.0 - airDrag) * airDragFactor;
             }
 
-            double arcHeight = waterLaunch ? WaterLeapArcHeight(distance, heightDiff)
-                : LeapArcHeight(distance, heightDiff);
+            double arcHeight = LeapArcHeight(distance, heightDiff);
             double nominalFlightSeconds = Math.Sqrt(8.0 * arcHeight
                 / Math.Max(0.001, gravityPerSecond * motionUnitsPerSecond));
             if (nominalFlightSeconds < 0.10 || double.IsNaN(nominalFlightSeconds)
@@ -2442,7 +1745,7 @@ namespace CompanionsMod
             for (int frames = Math.Max(6, nominalFrames - 3); frames <= nominalFrames + 3; frames++)
             {
                 double lowVelocity = 0.0;
-                double highVelocity = waterLaunch ? 0.65d : 0.35d;
+                double highVelocity = 0.35;
                 if (SimulateLeapVerticalFlight(highVelocity, frames, physicsDt, dtFactor,
                     dragPerFrame, gravityPerSecond) < heightDiff)
                     continue;
@@ -2479,8 +1782,7 @@ namespace CompanionsMod
 
             double flightSeconds = bestFrames * physicsDt;
             double verticalVelocity = bestVerticalVelocity;
-            double horizontalVelocity = distance / (flightSeconds * motionUnitsPerSecond)
-                * (waterLaunch ? 1.10d : 1.04d);
+            double horizontalVelocity = distance / (flightSeconds * motionUnitsPerSecond) * 1.04;
             double dirX = dx / distance;
             double dirZ = dz / distance;
             double vx = dirX * horizontalVelocity;
@@ -2497,7 +1799,6 @@ namespace CompanionsMod
 
             leapDirectionUnitX = dirX;
             leapDirectionUnitZ = dirZ;
-            waterLeapInProgress = waterLaunch;
             leapLaunchSpeed = horizontalVelocity;
             leapFlightSeconds = flightSeconds;
             leapPhysicsFrameTime = physicsDt;
@@ -2506,11 +1807,7 @@ namespace CompanionsMod
             // platform and applies 0.7 horizontal ground drag during that window.
             // PModuleMotionDrag still applies air drag afterwards in the same tick.
             // This does not cancel Y motion, but it strongly reduces X/Z.
-            // WaterLeap no sale de una plataforma: no tiene el rozamiento de apoyo
-            // ni la ventana coyote del salto terrestre. Modelar esa fricción aquí
-            // reduciría artificialmente el avance horizontal calculado para el agua.
-            leapGroundDragRetention = waterLaunch ? dragPerFrame
-                : Math.Pow(0.7, physicsDt * motionUnitsPerSecond) * dragPerFrame;
+            leapGroundDragRetention = Math.Pow(0.7, physicsDt * motionUnitsPerSecond) * dragPerFrame;
             // Sustituir la inercia previa evita que un giro o una caída anterior
             // desvíe el salto. La física del servidor aplica después gravedad y colisiones.
             entity.Pos.Motion.Set(vx, verticalVelocity, vz);
@@ -2588,8 +1885,7 @@ namespace CompanionsMod
                 + airTicks * leapAirDragRetention) / remainingTicks;
             averageRetention = Math.Max(0.05, Math.Min(1.0, averageRetention));
             double requiredSpeed = remainingAlong / (remainingTime * 60.0 * averageRetention);
-            double commandedSpeed = Math.Min(waterLeapInProgress ? 0.22d : 0.18d,
-                Math.Max(0.0, requiredSpeed * (waterLeapInProgress ? 1.08d : 1.03d)));
+            double commandedSpeed = Math.Min(0.18, Math.Max(0.0, requiredSpeed * 1.03));
             motion.Set(leapDirectionUnitX * commandedSpeed, motion.Y,
                 leapDirectionUnitZ * commandedSpeed);
             SetLeapMovementControls(false);
@@ -2711,23 +2007,14 @@ namespace CompanionsMod
                 int toX = (int)Math.Floor(st.Target.X);
                 int toY = (int)Math.Floor(st.Target.Y + 0.001);
                 int toZ = (int)Math.Floor(st.Target.Z);
-                if (st.Kind == StepKind.WaterLeap)
-                    blockedWaterLeapEdges.Add((fromX, fromY, fromZ, toX, toY, toZ));
-                else
-                    blockedLeapEdges.Add((fromX, fromY, fromZ, toX, toY, toZ));
+                blockedLeapEdges.Add((fromX, fromY, fromZ, toX, toY, toZ));
             }
-            Log("A* descarta esta transición " + (st.Kind == StepKind.WaterLeap ? "WaterLeap" : "Leap")
-                + " y busca otra ruta: " + reason
+            Log("A* descarta esta transición de salto y busca otra ruta: " + reason
                 + "; despegue=" + st.LeapFrom + "; aterrizaje=" + st.Target);
             StopLeapHorizontalMotion();
             leapJumped = false;
             leapLeftGround = false;
             leapAlignCommanded = false;
-            waterLeapInProgress = false;
-            waterLeapSurfaceNoProgress = 0f;
-            waterLeapSurfaceLastY = 0d;
-            waterLeapAlignNoProgress = 0f;
-            waterLeapAlignLastDistance = double.PositiveInfinity;
             leapPhase = NavLeapPhase.None;
             leapTimer = 0f;
             leapDirectionUnitX = leapDirectionUnitZ = leapLaunchSpeed = leapFlightSeconds = 0.0;
@@ -3010,14 +2297,11 @@ namespace CompanionsMod
 
         List<PathStep> FindPath(Vec3d from, Vec3d to, double tol, int expansionLimit, NavSearchStats stats,
             bool requireDifferentStartNodeAsGoal = false, System.Func<Vec3d, bool> nodeFilter = null,
-            double? goalHeightToleranceOverride = null, bool requireStartNodeSameHorizontalCell = false,
-            bool allowWaterTraversal = false)
+            double? goalHeightToleranceOverride = null, bool requireStartNodeSameHorizontalCell = false)
         {
             PrepNav();
-            Array.Clear(waterExitLearningPenaltyCache, 0, waterExitLearningPenaltyCache.Length);
-            Array.Clear(waterExitLearningPenaltyEvaluated, 0, waterExitLearningPenaltyEvaluated.Length);
             if (stats != null) stats.Outcome = "buscando";
-            NodeRec start = StartNode(from, stats, nodeFilter, requireStartNodeSameHorizontalCell, allowWaterTraversal);
+            NodeRec start = StartNode(from, stats, nodeFilter, requireStartNodeSameHorizontalCell);
             if (start == null)
             {
                 lastPlanNoStart = true;
@@ -3025,8 +2309,7 @@ namespace CompanionsMod
                 return null;
             }
             if (stats != null) stats.StartNode = "(" + start.X + "," + start.Y + "," + start.Z + ") superficie="
-                + start.Surface.ToString("0.00") + " agua=" + start.Water + " profundidad=" + start.WaterDepth
-                + " escalera=" + start.Ladder + " conector=" + start.SurfaceConnector;
+                + start.Surface.ToString("0.00") + " escalera=" + start.Ladder + " conector=" + start.SurfaceConnector;
             var all = new Dictionary<(int, int, int), NodeRec>();
             var open = new PriorityQueue<NodeRec, double>();
             start.G = 0;
@@ -3058,8 +2341,7 @@ namespace CompanionsMod
                     if (ch < stats.ClosestHeuristic)
                     {
                         stats.ClosestHeuristic = ch;
-                        stats.ClosestNode = "(" + cur.X + "," + cur.Y + "," + cur.Z + ") sup=" + cur.Surface.ToString("0.00")
-                            + " agua=" + cur.Water + " profundidad=" + cur.WaterDepth;
+                        stats.ClosestNode = "(" + cur.X + "," + cur.Y + "," + cur.Z + ") sup=" + cur.Surface.ToString("0.00");
                     }
                 }
 
@@ -3080,13 +2362,12 @@ namespace CompanionsMod
                 else if (withinGoalTolerance)
                 {
                     goal = cur;
-                    if (stats != null) stats.GoalNode = "(" + cur.X + "," + cur.Y + "," + cur.Z + ") sup=" + cur.Surface.ToString("0.00")
-                        + " agua=" + cur.Water + " profundidad=" + cur.WaterDepth;
+                    if (stats != null) stats.GoalNode = "(" + cur.X + "," + cur.Y + "," + cur.Z + ") sup=" + cur.Surface.ToString("0.00");
                     break;
                 }
 
                 edges.Clear();
-                Expand(cur, edges, stats, allowWaterTraversal);
+                Expand(cur, edges, stats);
                 foreach (Edge e in edges)
                 {
                     if (nodeFilter != null
@@ -3125,9 +2406,6 @@ namespace CompanionsMod
                     nn.Door = e.Door;
                     nn.Ladder = e.Ladder;
                     nn.SurfaceConnector = e.SurfaceConnector;
-                    nn.Water = e.Water;
-                    nn.WaterDepth = e.WaterDepth;
-                    nn.WaterAscend = e.WaterAscend;
                     open.Enqueue(nn, nn.F);
                 }
             }
@@ -3142,8 +2420,6 @@ namespace CompanionsMod
             var nodes = new List<NodeRec>();
             for (NodeRec n = goal; n != null; n = n.Parent) nodes.Add(n);
             nodes.Reverse();
-            if (nodes.Count > 1 && nodes[0].Water && nodes[0].WaterAscend)
-                nodes[1].WaterAscend = true;
             return BuildSteps(nodes, nodeFilter);
         }
 
@@ -3167,7 +2443,7 @@ namespace CompanionsMod
                 WaterShoreExit = !n.Water && n.Parent != null && n.Parent.Water
             };
 
-            if ((k == StepKind.Leap || k == StepKind.WaterLeap) && n.Parent != null)
+            if (k == StepKind.Leap && n.Parent != null)
             {
                 int dx = Math.Sign(n.X - n.Parent.X);
                 int dz = Math.Sign(n.Z - n.Parent.Z);
@@ -3175,7 +2451,7 @@ namespace CompanionsMod
                 step.LeapFrom = new Vec3d(n.Parent.X + 0.5, n.Parent.Surface, n.Parent.Z + 0.5);
                 step.LeapDirectionX = dx;
                 step.LeapDirectionZ = dz;
-                step.LeapGapCells = k == StepKind.WaterLeap ? 0 : Math.Max(1, distance - 1);
+                step.LeapGapCells = Math.Max(1, distance - 1);
             }
             return step;
         }
@@ -3418,23 +2694,8 @@ namespace CompanionsMod
         }
 
         NodeRec StartNode(Vec3d pos, NavSearchStats stats = null, System.Func<Vec3d, bool> nodeFilter = null,
-            bool requireSameHorizontalCell = false, bool allowWaterTraversal = false)
+            bool requireSameHorizontalCell = false)
         {
-            bool waterStartConfirmed = IsEntityInSwimmableWater(entity)
-                || IsCachedShallowWadingContact();
-            if (allowWaterTraversal && waterStartConfirmed)
-            {
-                if (!TryFindWaterStartNode(out NodeRec waterStart))
-                {
-                    if (stats != null) stats.StartLiquid++;
-                    return null;
-                }
-                Vec3d waterStartPosition = new Vec3d(waterStart.X + 0.5d, waterStart.Surface, waterStart.Z + 0.5d);
-                if (nodeFilter != null && !nodeFilter(waterStartPosition)) return null;
-                if (stats != null) { stats.StartChecked++; stats.StartValid++; }
-                return waterStart;
-            }
-
             int x = (int)Math.Floor(pos.X), z = (int)Math.Floor(pos.Z);
             int y0 = (int)Math.Floor(pos.Y + 0.05);
             NodeRec best = null;
@@ -3507,14 +2768,84 @@ namespace CompanionsMod
             return false;
         }
 
-        void Expand(NodeRec n, List<Edge> outEdges, NavSearchStats stats = null, bool allowWaterTraversal = false)
+        bool HasLocalSafeDropExit(int startX, int startY, int startZ,
+            double landingSurface, double sourceSurface)
+        {
+            int sourceHeightKey = (int)Math.Round(sourceSurface * 4d);
+            var cacheKey = (startX, startY, startZ, sourceHeightKey);
+            if (safeDropExitCache.TryGetValue(cacheKey, out bool cached)) return cached;
+
+            // No buscar muy lejos: una caída solo es aceptable si el compañero puede
+            // recuperar terreno equivalente por una rampa/escalón cercano. El límite
+            // evita convertir cada arista en una segunda búsqueda A* completa.
+            const int MaxSteps = 5;
+            const int MaxVisited = 72;
+            var queue = new Queue<(int X, int Y, int Z, double Surface, int Steps)>();
+            var visited = new HashSet<(int X, int Y, int Z)>();
+            queue.Enqueue((startX, startY, startZ, landingSurface, 0));
+            visited.Add((startX, startY, startZ));
+
+            // Cardinal only: diagonales no deben servir para declarar una salida que
+            // en el movimiento real cortaría esquinas o bordes de un agujero.
+            (int X, int Z)[] directions = { (1, 0), (-1, 0), (0, 1), (0, -1) };
+            int examined = 0;
+            while (queue.Count > 0 && examined < MaxVisited)
+            {
+                var current = queue.Dequeue();
+                examined++;
+                if (current.Steps >= MaxSteps) continue;
+
+                foreach (var dir in directions)
+                {
+                    int nx = current.X + dir.X;
+                    int nz = current.Z + dir.Z;
+                    // Explorar las tres alturas de suelo candidatas alrededor de la
+                    // celda vecina. InspectTerrain descarta chunks no cargados y apoyo
+                    // inválido, por lo que lo desconocido nunca cuenta como salida.
+                    for (int ny = current.Y - 1; ny <= current.Y + 1; ny++)
+                    {
+                        var key = (nx, ny, nz);
+                        if (visited.Contains(key)) continue;
+                        TerrainSample next = InspectTerrain(nx, ny, nz);
+                        if (!next.Standable || !next.Supported || next.Liquid || next.Ladder) continue;
+
+                        double stepHeight = next.Surface - current.Surface;
+                        if (stepHeight > 1.15 || stepHeight < -1.15) continue;
+
+                        if (stepHeight > 0.35
+                            && !FreeBody(current.X, current.Y + 2, current.Z)) continue;
+
+                        if (stepHeight < -0.35)
+                        {
+                            bool clearColumn = true;
+                            int fromY = (int)Math.Floor(next.Surface + 0.001d) + 1;
+                            int toY = (int)Math.Floor(current.Surface + 0.001d) + 1;
+                            for (int yy = fromY; yy <= toY; yy++)
+                            {
+                                if (!FreeBody(nx, yy, nz)) { clearColumn = false; break; }
+                            }
+                            if (!clearColumn) continue;
+                        }
+
+                        visited.Add(key);
+                        double deltaToOrigin = Math.Abs(next.Surface - sourceSurface);
+                        if (deltaToOrigin <= 1.15)
+                        {
+                            safeDropExitCache[cacheKey] = true;
+                            return true;
+                        }
+                        queue.Enqueue((nx, ny, nz, next.Surface, current.Steps + 1));
+                    }
+                }
+            }
+
+            safeDropExitCache[cacheKey] = false;
+            return false;
+        }
+
+        void Expand(NodeRec n, List<Edge> outEdges, NavSearchStats stats = null)
         {
             int x = n.X, y = n.Y, z = n.Z;
-            if (n.Water)
-            {
-                if (allowWaterTraversal) AddWaterTraversalEdges(n, outEdges, stats, fromWater: true);
-                return; // En el agua no se generan escaleras, puertas ni saltos terrestres.
-            }
 
             // ---- movimientos horizontales (8 direcciones) evaluados con percepción local ----
             for (int dx = -1; dx <= 1; dx++)
@@ -3551,10 +2882,22 @@ namespace CompanionsMod
                         if (stats != null) stats.RejectStepUp++;
                         continue;
                     }
-                    // Se permiten caídas caminando de hasta tres bloques, pero solo
-                    // cuando el destino está apoyado y todo el volumen entre la salida
-                    // y el aterrizaje está cargado y libre.
+                    // Límite físico anterior: ninguna caída caminable supera tres bloques.
+                    // Aplicarlo antes de la búsqueda de salida evita gastar el BFS local
+                    // en destinos que de todos modos serían rechazados.
                     if (diff < -WalkMaxSafeDrop - 0.05 && !lad2 && !n.Ladder)
+                    {
+                        if (stats != null) stats.RejectDrop++;
+                        continue;
+                    }
+
+                    // Una caída de dos o tres bloques no basta con que el suelo de
+                    // aterrizaje exista: antes de aceptarla se exige que una búsqueda
+                    // terrestre local encuentre una salida a la altura de origen.
+                    // Los saltos Leap y las transiciones acuáticas usan otras rutas y
+                    // no se modifican aquí.
+                    if (diff < -1.15 && !lad2 && !n.Ladder
+                        && !HasLocalSafeDropExit(x + dx, y + dy, z + dz, s2, n.Surface))
                     {
                         if (stats != null) stats.RejectDrop++;
                         continue;
@@ -3641,87 +2984,6 @@ namespace CompanionsMod
                     if (stats != null) stats.ClimbDownEdges++;
                 }
             }
-
-            if (allowWaterTraversal) AddWaterTraversalEdges(n, outEdges, stats, fromWater: false);
-        }
-
-        void AddWaterTraversalEdges(NodeRec from, List<Edge> outEdges, NavSearchStats stats, bool fromWater)
-        {
-            for (int i = 0; i < WaterCardinalDirections.Length; i++)
-            {
-                int x = from.X + WaterCardinalDirections[i].X;
-                int z = from.Z + WaterCardinalDirections[i].Z;
-                if (!IsCellLoaded(x, from.Y, z)) continue;
-
-                bool hasWaterColumn = TryGetWaterColumn(x, z, from.Surface, 3,
-                    out int topY, out int depth, out double waterFeetY);
-                if (hasWaterColumn)
-                {
-                    double vertical = Math.Abs(waterFeetY - from.Surface);
-                    if (vertical <= 1.05d)
-                    {
-                        NodeRec destination = new NodeRec
-                        {
-                            X = x, Y = topY, Z = z, Surface = waterFeetY,
-                            Water = true, WaterDepth = depth,
-                            WaterAscend = waterFeetY > from.Surface + 0.45d,
-                            Kind = StepKind.Walk
-                        };
-                        double cost = depth <= 1 ? 1.0d : 1.25d;
-                        cost += vertical * 0.35d;
-                        if (fromWater && from.WaterDepth <= 1 && depth >= 2) cost += 0.25d;
-                        cost += GetWaterTransitionSearchPenalty(from, destination);
-                        outEdges.Add(new Edge
-                        {
-                            X = x, Y = topY, Z = z, Surface = waterFeetY, Cost = cost,
-                            Kind = StepKind.Walk, Water = true, WaterDepth = depth,
-                            WaterAscend = destination.WaterAscend
-                        });
-                        if (stats != null)
-                        {
-                            stats.WaterEdges++;
-                            if (!fromWater) stats.WaterEntryEdges++;
-                        }
-                    }
-                }
-
-                // Una columna puede contener agua transitable y, a la vez, una
-                // plataforma seca elevada (orilla/repisa). Desde el agua conservamos
-                // ambas salidas posibles; no descartar la transición a tierra solo
-                // porque también exista una arista agua-agua en esa coordenada.
-                if (!fromWater || !TryFindWaterShoreStand(x, z, from.Surface, out double landSurface)) continue;
-                long nowMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
-                if (waterExitSearchActive && nowMs < waterExitRejectedShoreUntilMs
-                    && x == waterExitRejectedShoreX && z == waterExitRejectedShoreZ)
-                    continue;
-                double shoreVertical = landSurface - from.Surface;
-                if (Math.Abs(shoreVertical) > 1.15d) continue;
-                StepKind shoreStepKind = from.WaterDepth >= 2 ? StepKind.WaterLeap : StepKind.Walk;
-                var blockedWaterEdge = (from.X, from.Y, from.Z, x, (int)Math.Floor(landSurface + 0.001d), z);
-                if (shoreStepKind == StepKind.WaterLeap
-                    && blockedWaterLeapEdges.Contains(blockedWaterEdge)) continue;
-                NodeRec shore = new NodeRec
-                {
-                    X = x, Y = (int)Math.Floor(landSurface + 0.001d), Z = z,
-                    Surface = landSurface, Water = false, WaterDepth = 0,
-                    WaterAscend = landSurface > from.Surface + 0.45d, Kind = shoreStepKind
-                };
-                Vec3d shoreLaunch = new Vec3d(from.X + 0.5d, from.Surface, from.Z + 0.5d);
-                Vec3d shoreLanding = new Vec3d(shore.X + 0.5d, shore.Surface, shore.Z + 0.5d);
-                if (shoreStepKind == StepKind.WaterLeap
-                    && !IsLeapTrajectoryClear(shoreLaunch, shoreLanding, out _,
-                        allowWaterCells: true, minimumDistance: 0.45d, waterLaunch: true)) continue;
-                double shoreCost = (shoreStepKind == StepKind.WaterLeap ? 1.15d : 1.0d)
-                    + Math.Abs(shoreVertical) * 0.45d
-                    + GetWaterTransitionSearchPenalty(from, shore);
-                outEdges.Add(new Edge
-                {
-                    X = shore.X, Y = shore.Y, Z = shore.Z, Surface = shore.Surface,
-                    Cost = shoreCost, Kind = shoreStepKind, Water = false,
-                    WaterDepth = 0, WaterAscend = shore.WaterAscend
-                });
-                if (stats != null) stats.WaterExitEdges++;
-            }
         }
 
         // A* representa los huecos como transiciones físicas. El NPC observa el
@@ -3743,18 +3005,7 @@ namespace CompanionsMod
                 + Math.Max(0.0, heightDiff) * 0.20));
         }
 
-        double WaterLeapArcHeight(double horizontalDistance, double heightDiff)
-        {
-            // El impulso parte de una columna líquida, sin plataforma de despegue.
-            // El arco gana altura pronto para que el AABB completo supere el lateral
-            // de una orilla de un bloque antes de que el cuerpo avance sobre ella.
-            return Math.Max(1.35, Math.Min(1.80,
-                1.35 + Math.Max(0.0, horizontalDistance - 1.0) * 0.12
-                + Math.Max(0.0, heightDiff) * 0.22));
-        }
-
-        bool IsLeapTrajectoryClear(Vec3d fromFeet, Vec3d toFeet, out string reason,
-            bool allowWaterCells = false, double minimumDistance = 1.5d, bool waterLaunch = false)
+        bool IsLeapTrajectoryClear(Vec3d fromFeet, Vec3d toFeet, out string reason)
         {
             reason = null;
             if (fromFeet == null || toFeet == null)
@@ -3766,7 +3017,7 @@ namespace CompanionsMod
             double dx = toFeet.X - fromFeet.X;
             double dz = toFeet.Z - fromFeet.Z;
             double distance = Math.Sqrt(dx * dx + dz * dz);
-            if (distance < minimumDistance || distance > LeapMaxDistanceBlocks + 0.15)
+            if (distance < 1.5 || distance > LeapMaxDistanceBlocks + 0.15)
             {
                 reason = "distancia física fuera del alcance de salto";
                 return false;
@@ -3790,9 +3041,7 @@ namespace CompanionsMod
             }
 
             double heightDiff = toFeet.Y - fromFeet.Y;
-            double arcHeight = waterLaunch
-                ? WaterLeapArcHeight(distance, heightDiff)
-                : LeapArcHeight(distance, heightDiff);
+            double arcHeight = LeapArcHeight(distance, heightDiff);
             int samples = Math.Max(12, (int)Math.Ceiling(distance / 0.10));
             const double eps = 0.001;
 
@@ -3831,7 +3080,6 @@ namespace CompanionsMod
                     if (block == null || block.Id == 0) continue;
                     if (KindAt(block, bx, by, bz) == BKind.Liquid)
                     {
-                        if (allowWaterCells && IsSwimmableWaterBlock(block)) continue;
                         reason = "líquido dentro del volumen corporal en " + bx + "," + by + "," + bz;
                         return false;
                     }

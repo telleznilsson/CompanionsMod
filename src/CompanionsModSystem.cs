@@ -40,6 +40,9 @@ namespace CompanionsMod
         IClientNetworkChannel clientChannel;
         IServerNetworkChannel serverChannel;
         GuiCompanionDialog dialog;
+        GuiCompanionAppearance appearanceDialog;
+        GuiCompanionClothingDialog clothingDialog;
+        readonly Dictionary<long, GuiCompanionAppearance> pendingAppearanceDialogs = new Dictionary<long, GuiCompanionAppearance>();
         readonly Dictionary<string, PendingAssign> pending = new Dictionary<string, PendingAssign>();
 
         sealed class HiredRecord
@@ -141,7 +144,11 @@ namespace CompanionsMod
                 .RegisterChannel(ChannelName)
                 .RegisterMessageType<CompanionActionPacket>()
                 .RegisterMessageType<CompanionGearPacket>()
-                .RegisterMessageType<CompanionTalkPacket>();
+                .RegisterMessageType<CompanionTalkPacket>()
+                .RegisterMessageType<CompanionAppearancePacket>()
+                .RegisterMessageType<CompanionAppearanceResultPacket>()
+                .RegisterMessageType<CompanionAppearancePromptPacket>()
+                .RegisterMessageType<CompanionDressPacket>();
         }
 
         // ================= Servidor =================
@@ -153,9 +160,13 @@ namespace CompanionsMod
             decisionLearning ??= new CompanionDecisionLearning();
             serverChannel = api.Network.GetChannel(ChannelName);
             serverChannel.SetMessageHandler<CompanionActionPacket>((player, packet) => OnAction(player, packet));
+            serverChannel.SetMessageHandler<CompanionAppearancePacket>((player, packet) => OnAppearance(player, packet));
             RegisterCompanionCommands(api);
 
             api.Event.DidUseBlock += OnDidUseBlock;
+            // Un cierre por desconexión también debe retirar los inventarios temporales
+            // del compañero del InventoryManager de ese jugador.
+            api.Event.PlayerDisconnect += player => CloseAllCompanionGearInventories(player);
             api.Event.SaveGameLoaded += LoadHired;
             api.Event.SaveGameLoaded += LoadDecisionLearning;
             api.Event.SaveGameLoaded += () => CompanionSounds.Load(api);
@@ -1120,6 +1131,7 @@ namespace CompanionsMod
         {
             if (!string.IsNullOrEmpty(uid))
             {
+                CloseCompanionGearInventory(uid, entityId);
                 RemoveHireRecord(uid, entityId);
                 ReleaseGuardInterestReservationsForCompanion(uid, entityId);
                 var staleRescues = new List<(string ownerUid, long targetEntityId)>();
@@ -1127,6 +1139,63 @@ namespace CompanionsMod
                     if (pair.Key.ownerUid == uid && (pair.Value.RescuerEntityId == entityId || pair.Key.targetEntityId == entityId))
                         staleRescues.Add(pair.Key);
                 foreach (var key in staleRescues) rescueReservations.Remove(key);
+            }
+        }
+
+        /// <summary>Retira del administrador del propietario el inventario temporal de un NPC.
+        /// El cierre se sincroniza con el cliente para que su GUI y su lista de inventarios
+        /// abiertos no sigan ofreciendo ranuras de un compañero que ya no está disponible.</summary>
+        public void CloseCompanionGearInventory(string ownerUid, long entityId)
+        {
+            if (sapi?.World == null || string.IsNullOrEmpty(ownerUid) || entityId <= 0) return;
+            IServerPlayer owner = sapi.World.PlayerByUid(ownerUid) as IServerPlayer;
+            if (owner == null) return;
+
+            string inventoryId = "companiongear-" + entityId;
+            var opened = new List<IInventory>(owner.InventoryManager.OpenedInventories);
+            foreach (IInventory inventory in opened)
+            {
+                if (!(inventory is InventoryBase baseInventory)
+                    || !string.Equals(baseInventory.ClassName, "companiongear", StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(baseInventory.InventoryID, inventoryId, StringComparison.Ordinal))
+                    continue;
+
+                owner.InventoryManager.CloseInventory(inventory);
+                break;
+            }
+
+            // Cerrar también el inventario cosmético real del EntityBehaviorContainer.
+            Entity companion = sapi.World.GetEntityById(entityId);
+            InventoryBase dressInventory = companion?.GetBehavior<EntityBehaviorContainer>()?.Inventory;
+            if (dressInventory != null && owner.InventoryManager.OpenedInventories.Contains(dressInventory))
+                owner.InventoryManager.CloseInventory(dressInventory);
+
+            // No condicionarlo a que el servidor encuentre sus copias abiertas: ante una
+            // desincronización la GUI cliente podría seguir visible aunque ya no figure abierta.
+            serverChannel?.SendPacket(new CompanionGearPacket { EntityId = entityId, Close = true }, owner);
+            serverChannel?.SendPacket(new CompanionDressPacket { EntityId = entityId, Close = true }, owner);
+        }
+
+        void CloseAllCompanionGearInventories(IPlayer player)
+        {
+            if (player?.InventoryManager == null) return;
+            var opened = new List<IInventory>(player.InventoryManager.OpenedInventories);
+            foreach (IInventory inventory in opened)
+            {
+                if (inventory is InventoryBase baseInventory
+                    && string.Equals(baseInventory.ClassName, "companiongear", StringComparison.OrdinalIgnoreCase))
+                    player.InventoryManager.CloseInventory(inventory);
+            }
+
+            if (sapi?.World != null && !string.IsNullOrEmpty(player.PlayerUID))
+            {
+                foreach (long id in GetHiredCompanionIds(player.PlayerUID))
+                {
+                    Entity companion = sapi.World.GetEntityById(id);
+                    InventoryBase dressInventory = companion?.GetBehavior<EntityBehaviorContainer>()?.Inventory;
+                    if (dressInventory != null && player.InventoryManager.OpenedInventories.Contains(dressInventory))
+                        player.InventoryManager.CloseInventory(dressInventory);
+                }
             }
         }
 
@@ -1303,6 +1372,41 @@ namespace CompanionsMod
             return block != null && block.Id != 0 && block.CollisionBoxes != null && block.CollisionBoxes.Length > 0;
         }
 
+        void OnAppearance(IServerPlayer player, CompanionAppearancePacket packet)
+        {
+            if (player == null || packet == null) return;
+
+            Entity entity = sapi?.World?.GetEntityById(packet.EntityId);
+            var behavior = entity?.GetBehavior<EntityBehaviorCompanion>();
+            bool accepted = false;
+            bool locked = entity != null && CompanionAppearance.IsLocked(entity);
+            bool inRange = entity != null && player.Entity != null
+                && player.Entity.Pos.Dimension == entity.Pos.Dimension
+                && player.Entity.Pos.XYZ.SquareDistanceTo(entity.Pos.XYZ) <= 64.0;
+
+            // La apariencia inicial se fija después de contratar y solo por el propietario.
+            if (entity != null && entity.Alive && behavior != null && behavior.IsHired
+                && behavior.OwnerUid == player.PlayerUID && inRange && !locked)
+            {
+                accepted = CompanionAppearance.TryApply(entity, sapi, packet.Name, packet.PartCodes, packet.VariantCodes);
+            }
+
+            if (!accepted)
+            {
+                string key = locked || (entity != null && CompanionAppearance.IsLocked(entity))
+                    ? "companionsmod:msg-appearance-locked"
+                    : "companionsmod:msg-appearance-denied";
+                player.SendMessage(GlobalConstants.GeneralChatGroup,
+                    Lang.GetL(player.LanguageCode, key), EnumChatType.Notification);
+            }
+
+            serverChannel?.SendPacket(new CompanionAppearanceResultPacket
+            {
+                EntityId = packet.EntityId,
+                Accepted = accepted
+            }, player);
+        }
+
         void OnAction(IServerPlayer player, CompanionActionPacket packet)
         {
             Entity entity = sapi.World.GetEntityById(packet.EntityId);
@@ -1319,12 +1423,62 @@ namespace CompanionsMod
             var behavior = entity.GetBehavior<EntityBehaviorCompanion>();
             if (behavior == null) return;
 
+            if ((CompanionAction)packet.Action == CompanionAction.OpenDress)
+            {
+                if (!behavior.IsHired || behavior.OwnerUid != player.PlayerUID) return;
+                InventoryBase dressInventory = entity.GetBehavior<EntityBehaviorContainer>()?.Inventory;
+                if (dressInventory == null || dressInventory.Count < 12) return;
+
+                // Evita que el inventario principal y el de vestimenta queden abiertos
+                // simultáneamente para el mismo propietario.
+                InventoryGeneric gearInventory = behavior.GearInventory;
+                if (player.InventoryManager.OpenedInventories.Contains(gearInventory))
+                {
+                    player.InventoryManager.CloseInventory(gearInventory);
+                    serverChannel.SendPacket(new CompanionGearPacket { EntityId = entity.EntityId, Close = true }, player);
+                }
+
+                foreach (IInventory opened in player.InventoryManager.OpenedInventories)
+                {
+                    if (opened is InventoryBase openedBase
+                        && string.Equals(openedBase.ClassName, "companiongear", StringComparison.OrdinalIgnoreCase))
+                    {
+                        player.SendMessage(GlobalConstants.GeneralChatGroup,
+                            Lang.GetL(player.LanguageCode, "companionsmod:msg-gear-already-open"), EnumChatType.Notification);
+                        return;
+                    }
+                }
+
+                if (!player.InventoryManager.OpenedInventories.Contains(dressInventory))
+                    player.InventoryManager.OpenInventory(dressInventory);
+                serverChannel.SendPacket(new CompanionDressPacket { EntityId = entity.EntityId }, player);
+                return;
+            }
+
             if ((CompanionAction)packet.Action == CompanionAction.OpenGear)
             {
                 if (!behavior.IsHired || behavior.OwnerUid != player.PlayerUID) return;
 
                 InventoryGeneric inv = behavior.GearInventory;
-                player.InventoryManager.OpenInventory(inv);
+                // El cliente mantiene una sola GuiCompanionDialog activa. No abrir un
+                // segundo inventario en el servidor si el primero todavía está abierto:
+                // OnGearPacket descartaría el segundo paquete y dejaría los extremos
+                // cliente/servidor desincronizados.
+                foreach (IInventory opened in player.InventoryManager.OpenedInventories)
+                {
+                    if (opened is InventoryBase openedBase
+                        && string.Equals(openedBase.ClassName, "companiongear", StringComparison.OrdinalIgnoreCase)
+                        && !ReferenceEquals(opened, inv))
+                    {
+                        player.SendMessage(GlobalConstants.GeneralChatGroup,
+                            Lang.GetL(player.LanguageCode, "companionsmod:msg-gear-already-open"), EnumChatType.Notification);
+                        return;
+                    }
+                }
+
+                // Un duplicado de OpenGear no debe abrir dos veces el mismo inventario.
+                if (!player.InventoryManager.OpenedInventories.Contains(inv))
+                    player.InventoryManager.OpenInventory(inv);
 
                 var tree = new TreeAttribute();
                 inv.ToTreeAttributes(tree);
@@ -1332,8 +1486,16 @@ namespace CompanionsMod
                 return;
             }
 
+            bool wasHired = behavior.IsHired;
             behavior.HandleAction(player, (CompanionAction)packet.Action, packet.Role, packet.Option,
                 packet.Radius, packet.RecollectionCloseDefense);
+
+            if ((CompanionAction)packet.Action == CompanionAction.Hire && !wasHired
+                && behavior.IsHired && behavior.OwnerUid == player.PlayerUID
+                && !CompanionAppearance.IsLocked(entity))
+            {
+                serverChannel.SendPacket(new CompanionAppearancePromptPacket { EntityId = entity.EntityId }, player);
+            }
         }
 
         // ---- Asignar cofre / cama: el siguiente clic derecho del jugador ----
@@ -1362,8 +1524,14 @@ namespace CompanionsMod
                 if (sapi.World.BlockAccessor.GetBlockEntity(sel.Position) is IBlockEntityContainer container
                     && container.Inventory != null)
                 {
-                    b.SetStorage(sel.Position.Copy());
                     pending.Remove(player.PlayerUID);
+                    if (CompanionGear.IsGroundStorage(container))
+                    {
+                        player.SendMessage(GlobalConstants.GeneralChatGroup,
+                            Lang.GetL(lang, "companionsmod:msg-storage-ground-unsupported"), EnumChatType.Notification);
+                        return;
+                    }
+                    b.SetStorage(sel.Position.Copy());
                     player.SendMessage(GlobalConstants.GeneralChatGroup,
                         Lang.GetL(lang, "companionsmod:msg-chest-set"), EnumChatType.Notification);
                 }
@@ -1388,6 +1556,9 @@ namespace CompanionsMod
             clientChannel = api.Network.GetChannel(ChannelName);
             clientChannel.SetMessageHandler<CompanionGearPacket>(OnGearPacket);
             clientChannel.SetMessageHandler<CompanionTalkPacket>(OnTalkPacket);
+            clientChannel.SetMessageHandler<CompanionAppearanceResultPacket>(OnAppearanceResult);
+            clientChannel.SetMessageHandler<CompanionAppearancePromptPacket>(OnAppearancePromptPacket);
+            clientChannel.SetMessageHandler<CompanionDressPacket>(OnDressPacket);
         }
 
         /// <summary>Sin contratar: ventana de contratación.</summary>
@@ -1397,6 +1568,103 @@ namespace CompanionsMod
             if (dialog != null && dialog.IsOpened()) return;
             dialog = new GuiCompanionDialog(capi, entity, clientChannel, null);
             dialog.TryOpen();
+        }
+
+        /// <summary>Abre el selector cosmético únicamente para el acompañante contratado por el jugador.</summary>
+        public void OpenAppearanceDialog(Entity entity)
+        {
+            if (capi == null || clientChannel == null || entity == null || !entity.Alive) return;
+            var behavior = entity.GetBehavior<EntityBehaviorCompanion>();
+            if (behavior == null || !behavior.IsHired
+                || behavior.OwnerUid != capi.World.Player?.PlayerUID
+                || CompanionAppearance.IsLocked(entity)) return;
+            if (pendingAppearanceDialogs.ContainsKey(entity.EntityId)) return;
+            if (appearanceDialog != null && appearanceDialog.IsOpened()) return;
+
+            appearanceDialog = new GuiCompanionAppearance(capi, entity, SendAppearanceRequest);
+            appearanceDialog.TryOpen();
+        }
+
+        void OnAppearancePromptPacket(CompanionAppearancePromptPacket packet)
+        {
+            if (packet == null || packet.EntityId <= 0 || capi == null) return;
+            // El atributo de propietario puede llegar un instante después del paquete
+            // de apertura. Reintentar brevemente evita perder el popup por el orden de red.
+            capi.Event.RegisterCallback(dt => TryOpenAppearancePrompt(packet.EntityId, 0), 180);
+        }
+
+        void TryOpenAppearancePrompt(long entityId, int attempt)
+        {
+            Entity target = capi?.World?.GetEntityById(entityId);
+            var behavior = target?.GetBehavior<EntityBehaviorCompanion>();
+            if (target != null && target.Alive && behavior != null && behavior.IsHired
+                && behavior.OwnerUid == capi.World.Player?.PlayerUID)
+            {
+                if (!CompanionAppearance.IsLocked(target)) OpenAppearanceDialog(target);
+                return;
+            }
+            if (attempt < 6)
+                capi?.Event.RegisterCallback(dt => TryOpenAppearancePrompt(entityId, attempt + 1), 180);
+        }
+
+        void SendAppearanceRequest(GuiCompanionAppearance dialog, CompanionAppearancePacket packet)
+        {
+            if (dialog == null || packet == null || clientChannel == null) return;
+            pendingAppearanceDialogs[packet.EntityId] = dialog;
+            clientChannel.SendPacket(packet);
+        }
+
+        void OnAppearanceResult(CompanionAppearanceResultPacket packet)
+        {
+            if (packet == null) return;
+            if (!pendingAppearanceDialogs.TryGetValue(packet.EntityId, out GuiCompanionAppearance appearance)) return;
+            pendingAppearanceDialogs.Remove(packet.EntityId);
+            appearance?.HandleServerResult(packet.Accepted);
+
+            if (packet.Accepted)
+            {
+                Entity target = capi?.World?.GetEntityById(packet.EntityId);
+                target?.WatchedAttributes?.SetBool(CompanionAppearance.LockedKey, true);
+            }
+        }
+
+        /// <summary>Abre la ropa usando el inventario de vestimenta ya persistido en el NPC.</summary>
+        public void RequestOpenDress(Entity entity)
+        {
+            if (capi == null || clientChannel == null || entity == null || !entity.Alive) return;
+            if (dialog != null && dialog.IsOpened()) return;
+            clientChannel.SendPacket(new CompanionActionPacket
+            {
+                EntityId = entity.EntityId,
+                Action = (int)CompanionAction.OpenDress
+            });
+        }
+
+        void OnDressPacket(CompanionDressPacket packet)
+        {
+            if (packet == null || capi == null) return;
+            if (packet.Close)
+            {
+                if (clothingDialog != null && clothingDialog.CloseFromServer(packet.EntityId)) return;
+                Entity closingEntity = capi.World.GetEntityById(packet.EntityId);
+                InventoryBase closingInventory = closingEntity?.GetBehavior<EntityBehaviorContainer>()?.Inventory;
+                IPlayerInventoryManager manager = capi.World.Player?.InventoryManager;
+                if (closingInventory != null && manager != null && manager.OpenedInventories.Contains(closingInventory))
+                    manager.CloseInventory(closingInventory);
+                return;
+            }
+
+            Entity entity = capi.World.GetEntityById(packet.EntityId);
+            var behavior = entity?.GetBehavior<EntityBehaviorCompanion>();
+            if (entity == null || !entity.Alive || behavior == null || !behavior.IsHired
+                || behavior.OwnerUid != capi.World.Player?.PlayerUID) return;
+            if (dialog != null && dialog.IsOpened()) return;
+            if (clothingDialog != null && clothingDialog.IsOpened()) return;
+
+            InventoryBase inventory = entity.GetBehavior<EntityBehaviorContainer>()?.Inventory;
+            if (inventory == null || inventory.Count < 12) return;
+            clothingDialog = new GuiCompanionClothingDialog(capi, entity, inventory, RequestOpenGear);
+            clothingDialog.TryOpen();
         }
 
         /// <summary>Contratado: pide al servidor el inventario; la ventana se abre al recibirlo.</summary>
@@ -1419,8 +1687,24 @@ namespace CompanionsMod
 
         void OnGearPacket(CompanionGearPacket packet)
         {
-            Entity entity = capi.World.GetEntityById(packet.EntityId);
-            if (entity == null) return;
+            if (packet.Close)
+            {
+                if (dialog != null && dialog.CloseFromServer(packet.EntityId)) return;
+                IPlayerInventoryManager manager = capi?.World?.Player?.InventoryManager;
+                if (manager == null) return;
+                var opened = new List<IInventory>(manager.OpenedInventories);
+                foreach (IInventory inventory in opened)
+                {
+                    if (inventory is InventoryBase baseInventory
+                        && string.Equals(baseInventory.ClassName, "companiongear", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(baseInventory.InventoryID, "companiongear-" + packet.EntityId, StringComparison.Ordinal))
+                        manager.CloseInventory(inventory); // El servidor ya cerró su extremo.
+                }
+                return;
+            }
+
+            Entity entity = capi?.World?.GetEntityById(packet.EntityId);
+            if (entity == null || packet.Data == null) return;
             if (dialog != null && dialog.IsOpened()) return;
 
             InventoryGeneric inv = CompanionGear.Create(capi, packet.EntityId);
@@ -1438,6 +1722,9 @@ namespace CompanionsMod
             harmony = null;
             guardInterestReservations.Clear();
             guardInterestCooldowns.Clear();
+            pendingAppearanceDialogs.Clear();
+            appearanceDialog = null;
+            clothingDialog = null;
             if (decisionLearning?.IsDirty == true) SaveDecisionLearning();
             base.Dispose();
         }

@@ -17,12 +17,16 @@ namespace CompanionsMod
         readonly IClientNetworkChannel channel;
         readonly InventoryGeneric inv;
         bool refreshQueued;
+        bool serverCloseRequested;
         long healthListenerId;
         bool showWorkConfig;
         CompanionRole selectedWorkRole;
         CompanionGuardianMode selectedGuardianMode;
         bool selectedRecollectionCloseDefense;
         int selectedWorkRadius = 15;
+
+        public long EntityId => entity?.EntityId ?? 0L;
+        public bool IsHireDialog => inv == null;
 
         public override string ToggleKeyCombinationCode => null;
         public override bool PrefersUngrabbedMouse => true;
@@ -47,20 +51,35 @@ namespace CompanionsMod
             ElementBounds textBounds = ElementBounds.Fixed(0, 30, 400, 62);
             ElementBounds hireBounds = ElementBounds.Fixed(0, 100, 400, 30);
 
-            SingleComposer = capi.Gui
+            var composer = capi.Gui
                 .CreateCompo("companionsmod-hire", dialogBounds)
                 .AddShadedDialogBG(bgBounds)
                 .AddDialogTitleBar(Lang.Get("companionsmod:dlg-title"), () => TryClose())
                 .BeginChildElements(bgBounds)
                     .AddStaticText(status, CairoFont.WhiteSmallText(), textBounds)
                     .AddSmallButton(Lang.Get("companionsmod:dlg-hire", EntityBehaviorCompanion.HireCostGears),
-                        () => Send(CompanionAction.Hire, 0), hireBounds)
-                .EndChildElements()
-                .Compose();
+                        () => Send(CompanionAction.Hire, 0), hireBounds);
+
+            SingleComposer = composer.EndChildElements().Compose();
+        }
+
+        bool OpenAppearance()
+        {
+            if (CompanionAppearance.IsLocked(entity)) return true;
+            capi.ModLoader.GetModSystem<CompanionsModSystem>()?.OpenAppearanceDialog(entity);
+            return true;
+        }
+
+        bool OpenClothing()
+        {
+            CompanionsModSystem system = capi.ModLoader.GetModSystem<CompanionsModSystem>();
+            TryClose();
+            capi.Event.RegisterCallback(dt => system?.RequestOpenDress(entity), 180);
+            return true;
         }
 
         // ---------------- Gestión + inventario ----------------
-        static readonly int[] HotbarSlots = { 0, 1, 2, 3 };
+        static readonly int[] HotbarSlots = { 0, 1, 2, 3, 4 };
         static readonly int[] ArmorSlots = { CompanionGear.Armor1, CompanionGear.Armor2, CompanionGear.Armor3 };
         static readonly int[] BackpackSlots = { CompanionGear.BackpackStart, CompanionGear.BackpackStart + 1, CompanionGear.BackpackStart + 2, CompanionGear.BackpackStart + 3 };
         static readonly int[] FoodSlots = { CompanionGear.FoodStart, CompanionGear.FoodStart + 1, CompanionGear.FoodStart + 2, CompanionGear.FoodStart + 3 };
@@ -202,10 +221,12 @@ namespace CompanionsMod
             ElementBounds c2 = ElementBounds.Fixed(213, 324, 207, 30);
             ElementBounds c3 = ElementBounds.Fixed(0, 360, 420, 30);
 
-            ElementBounds eqTitle = ElementBounds.Fixed(0, 402, 210, 20);
-            ElementBounds armorTitle = ElementBounds.Fixed(215, 402, 205, 20);
-            ElementBounds eqGrid = ElementStdBounds.SlotGrid(EnumDialogArea.None, 0, 424, 4, 1);
-            ElementBounds armorGrid = ElementStdBounds.SlotGrid(EnumDialogArea.None, 215, 424, 3, 1);
+            ElementBounds clothingButton = ElementBounds.Fixed(0, 396, 207, 30);
+            ElementBounds appearanceButton = ElementBounds.Fixed(213, 396, 207, 30);
+            ElementBounds eqTitle = ElementBounds.Fixed(0, 438, 238, 20);
+            ElementBounds armorTitle = ElementBounds.Fixed(270, 438, 150, 20);
+            ElementBounds eqGrid = ElementStdBounds.SlotGrid(EnumDialogArea.None, 0, 460, 5, 1);
+            ElementBounds armorGrid = ElementStdBounds.SlotGrid(EnumDialogArea.None, 270, 460, 3, 1);
 
             // ---------- consumibles y arquería: se trasladan a la zona libre derecha ----------
             // La ventana conserva la altura del diseño de cuatro mochilas. El espacio
@@ -285,9 +306,10 @@ namespace CompanionsMod
                         () => Stay(CompanionAction.AssignBed, 0), c2)
                     .AddSmallButton(Lang.Get("companionsmod:dlg-assign-home"),
                         () => Stay(CompanionAction.SetHome, 0), c3)
+                    .AddSmallButton(Lang.Get("companionsmod:dlg-clothing"), OpenClothing, clothingButton)
                     .AddStaticText(Lang.Get("companionsmod:dlg-eq-title"), CairoFont.WhiteSmallText(), eqTitle)
                     .AddStaticText(Lang.Get("companionsmod:dlg-armor-title"), CairoFont.WhiteSmallText(), armorTitle)
-                    .AddItemSlotGrid(inv, SendInvPacket, 4, HotbarSlots, eqGrid, "eqslots")
+                    .AddItemSlotGrid(inv, SendInvPacket, 5, HotbarSlots, eqGrid, "eqslots")
                     .AddItemSlotGrid(inv, SendInvPacket, 3, ArmorSlots, armorGrid, "armorslots")
                     .AddStaticText(Lang.Get("companionsmod:dlg-food-title"), CairoFont.WhiteSmallText(), foodTitle)
                     .AddStaticText(Lang.Get("companionsmod:dlg-heal-title"), CairoFont.WhiteSmallText(), healTitle)
@@ -305,6 +327,12 @@ namespace CompanionsMod
                     .AddItemSlotGrid(inv, SendInvPacket, 6, Range(CompanionGear.StorageStart, CompanionGear.StorageBase), storageGrid, "storageslots")
                     .AddStaticText(Lang.Get("companionsmod:dlg-bagslot-title"), CairoFont.WhiteSmallText().WithFontSize(12).WithOrientation(EnumTextOrientation.Center), backpacksTitle)
                     .AddItemSlotGrid(inv, SendInvPacket, 1, BackpackSlots, backpacksGrid, "backpackslots");
+
+            if (!CompanionAppearance.IsLocked(entity))
+            {
+                compo = compo.AddSmallButton(Lang.Get("companionsmod:dlg-appearance-reopen"),
+                    OpenAppearance, appearanceButton);
+            }
 
             bool needsExtraScrollbar = extraRows > 4;
             if (extra > 0)
@@ -602,6 +630,20 @@ namespace CompanionsMod
             }
         }
 
+        /// <summary>El servidor ya cerró esta instancia; limpiar solo el registro local, sin reenviar otro cierre.</summary>
+        public bool CloseFromServer(long entityId)
+        {
+            if (inv == null || entity == null || entity.EntityId != entityId || !IsOpened()) return false;
+            serverCloseRequested = true;
+            TryClose();
+            if (IsOpened())
+            {
+                serverCloseRequested = false;
+                return false;
+            }
+            return true;
+        }
+
         public override void OnGuiClosed()
         {
             if (inv != null)
@@ -610,8 +652,12 @@ namespace CompanionsMod
                 if (healthListenerId != 0) { capi.Event.UnregisterGameTickListener(healthListenerId); healthListenerId = 0; }
                 foreach (string key in new[] { "eqslots", "armorslots", "backpackslots", "foodslots", "healslots", "bowslots", "arrowslots", "offhandslot", "storageslots", "extraslots" })
                     SingleComposer?.GetSlotGrid(key)?.OnGuiClosed(capi);
-                capi.World.Player.InventoryManager.CloseInventory(inv);
+                if (serverCloseRequested)
+                    capi.World.Player.InventoryManager.CloseInventory(inv);
+                else
+                    capi.World.Player.InventoryManager.CloseInventoryAndSync(inv);
             }
+            serverCloseRequested = false;
             base.OnGuiClosed();
         }
 

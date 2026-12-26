@@ -80,6 +80,18 @@ namespace CompanionsMod
 
         public EntityBehaviorCompanion(Entity entity) : base(entity) { }
 
+        public override void OnEntityLoaded()
+        {
+            base.OnEntityLoaded();
+            CompanionAppearance.PrepareEntity(entity);
+        }
+
+        public override void OnEntitySpawn()
+        {
+            base.OnEntitySpawn();
+            CompanionAppearance.PrepareEntity(entity);
+        }
+
         public override void Initialize(EntityProperties properties, JsonObject attributes)
         {
             base.Initialize(properties, attributes);
@@ -547,10 +559,9 @@ namespace CompanionsMod
         }
 
         /// <summary>
-        /// Migra inventarios antiguos al diseño v6, que amplía la reserva de almacenamiento
-        /// adicional sin mover las ranuras existentes. v5 tenía 62 ranuras (0-61); v6 conserva
-        /// exactamente esos índices y agrega capacidad libre después de la última ranura anterior.
-        /// También mantiene las rutas históricas de migración v1-v4.
+        /// Migra inventarios antiguos al diseño v7: cinco ranuras de herramientas/armas,
+        /// tres ranuras de armadura a continuación y +1 en todas las ranuras posteriores.
+        /// v6 tenía 158 ranuras; las antiguas v1-v5 conservan sus rutas de conversión históricas.
         /// </summary>
         void MigrateOldInventory(InventoryGeneric target, ITreeAttribute saved)
         {
@@ -567,35 +578,48 @@ namespace CompanionsMod
                 if (st == null) continue;
 
                 int to;
-                if (q == 62)
+                if (q == target.Count)
                 {
-                    // v5 -> v6: los 62 índices anteriores permanecen idénticos; solo se amplía
-                    // el inventario al final. Copiarlos tal cual conserva equipo y botín existente.
+                    // Recuperación defensiva: los datos ya tienen el tamaño v7.
                     to = i;
-                }
-                else if (q == 56)
-                {
-                    // v4 -> v5: 0-17 conservan su índice; las 38 ranuras de almacenamiento
-                    // se desplazan seis posiciones para abrir las nuevas ranuras 18-23.
-                    to = i < 18 ? i : i + 6;
                 }
                 else
                 {
-                    int v3Slot;
-                    if (q == 35) v3Slot = i;                                  // v3
-                    else if (q == 33) v3Slot = i < 2 ? i : i + 2;            // v2 -> v3
-                    else if (q == 18)                                       // v1 -> v3
+                    int v6Slot;
+                    if (q == 158 || q == 62)
                     {
-                        if (i < 2) v3Slot = i;
-                        else if (i == 2) v3Slot = 12;                        // medicina
-                        else if (i <= 5) v3Slot = CompanionGear.Armor1 + (i - 3);
-                        else v3Slot = 15 + (i - 6);                          // almacenamiento antiguo
+                        // v6 (158) y v5 (62): disposición original compartida; v7
+                        // inserta la nueva herramienta en el índice 4 y desplaza lo demás.
+                        v6Slot = i;
                     }
-                    else continue;
+                    else if (q == 56)
+                    {
+                        // v4 -> v6: 0-17 conservan índice y las 38 ranuras de
+                        // almacenamiento se desplazan seis posiciones.
+                        v6Slot = i < 18 ? i : i + 6;
+                    }
+                    else
+                    {
+                        int v3Slot;
+                        if (q == 35) v3Slot = i;                         // v3
+                        else if (q == 33) v3Slot = i < 2 ? i : i + 2;   // v2 -> v3
+                        else if (q == 18)                               // v1 -> v3
+                        {
+                            if (i < 2) v3Slot = i;
+                            else if (i == 2) v3Slot = 12;                // medicina
+                            else if (i <= 5) v3Slot = 4 + (i - 3);       // armadura
+                            else v3Slot = 15 + (i - 6);                  // almacenamiento antiguo
+                        }
+                        else continue;
 
-                    // v3: 0-6 iguales, 7 era la única mochila, el resto se desplaza +3.
-                    to = v3Slot == 7 ? CompanionGear.BackpackStart
-                        : v3Slot >= 8 ? v3Slot + 3 : v3Slot;
+                        // v3 -> v6: 0-6 iguales, 7 era la única mochila y
+                        // las ranuras desde 8 se desplazaban +3.
+                        v6Slot = v3Slot == 7 ? 7 : v3Slot >= 8 ? v3Slot + 3 : v3Slot;
+                    }
+
+                    // v6 -> v7: conservar 0-3; desplazar armadura, mochila,
+                    // consumibles, arco/flechas, mano secundaria y almacenamiento +1.
+                    to = v6Slot < 4 ? v6Slot : v6Slot + 1;
                 }
 
                 if (to >= 0 && to < target.Count && target[to].Itemstack == null)
@@ -818,12 +842,14 @@ namespace CompanionsMod
                 CompanionsModSystem modSystem = entity.Api.ModLoader.GetModSystem<CompanionsModSystem>();
                 if (despawn.Reason == EnumDespawnReason.Unload)
                 {
-                    // Capturar la posición real antes de que la entidad salga de memoria.
-                    // La guardaremos junto al registro de contrato en el siguiente save.
+                    // Descargar el chunk no cancela el contrato, pero sí cierra la GUI
+                    // temporal. Capturamos luego la posición real antes de salir de memoria.
+                    modSystem?.CloseCompanionGearInventory(OwnerUid, entity.EntityId);
                     modSystem?.UpdateCompanionMapPosition(OwnerUid, entity);
                 }
                 else if (despawn.Reason != EnumDespawnReason.Disconnect)
                 {
+                    // ReleaseHire realiza el cierre sincronizado; no repetirlo aquí.
                     modSystem?.ReleaseHire(OwnerUid, entity.EntityId);
                 }
             }

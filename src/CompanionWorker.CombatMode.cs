@@ -223,204 +223,38 @@ namespace CompanionsMod
             return FindBowSlot()?.Itemstack != null && FindArrowSlot()?.Itemstack != null;
         }
 
-        void ClearCombatNavigationOwnership()
+        bool HasUsableCombatKit()
         {
-            combatNavigationTargetEntityId = 0L;
-            combatNavigationTargetPosition = null;
-            combatNavigationStand = null;
-            combatNavigationTargetInWater = false;
-            combatNavigationAllowsWaterTraversal = false;
-            combatNavigationContainsWaterSteps = false;
+            return FindWeaponSlot()?.Itemstack != null || HasCombatBowAndAmmo();
         }
 
-        void MarkCombatNavigationOwnership(long targetEntityId, bool allowWaterTraversal)
-        {
-            if (targetEntityId == 0L || !allowWaterTraversal || !navigating
-                || path == null || pathIdx < 0 || pathIdx >= path.Count || navTarget == null
-                || waterEscapeRouteActive || waterExitSearchActive
-                || coordinatedTaskOwner == AutonomyIntent.WaterEscape) return;
-
-            Entity target = sapi?.World?.GetEntityById(targetEntityId);
-            if (target == null || !target.Alive || !IsHostile(target)
-                || target.Pos.Dimension != entity.Pos.Dimension) return;
-
-            bool containsWater = false;
-            for (int i = Math.Max(0, pathIdx); i < path.Count; i++)
-            {
-                PathStep step = path[i];
-                if (step.Water || step.WaterTransition)
-                {
-                    containsWater = true;
-                    break;
-                }
-            }
-
-            combatNavigationTargetEntityId = targetEntityId;
-            combatNavigationTargetPosition = target.Pos.XYZ.Clone();
-            combatNavigationStand = navTarget.Clone();
-            combatNavigationTargetInWater = IsEntityInSwimmableWater(target);
-            combatNavigationAllowsWaterTraversal = navAllowWaterTraversal;
-            combatNavigationContainsWaterSteps = containsWater;
-        }
-
-        bool TryPreserveActiveCombatNavigationDuringValidation(string reason, long requiredTargetEntityId = 0L)
-        {
-            // Solo conserva una ruta que el A* compartido ya entregó al seguidor para
-            // un objetivo concreto. No confunde una ruta de trabajo, huida o WaterEscape
-            // con una aproximación de combate.
-            if (!fighting || !navigating || path == null || pathIdx < 0 || pathIdx >= path.Count
-                || navTarget == null || combatNavigationTargetEntityId == 0L
-                || !combatNavigationAllowsWaterTraversal || !navAllowWaterTraversal
-                || waterEscapeRouteActive || waterExitSearchActive
-                || coordinatedTaskOwner == AutonomyIntent.WaterEscape
-                || guardThreatRetreating || fleeing || retreating) return false;
-
-            long targetId = combatNavigationTargetEntityId;
-            if (requiredTargetEntityId != 0L && targetId != requiredTargetEntityId) return false;
-
-            Entity target = sapi?.World?.GetEntityById(targetId);
-            if (target == null || !target.Alive || !IsHostile(target)
-                || target.Pos.Dimension != entity.Pos.Dimension
-                || combatNavigationTargetPosition == null || combatNavigationStand == null
-                || navTarget.DistanceTo(combatNavigationStand) > 0.45d
-                || combatNavigationTargetPosition.DistanceTo(target.Pos.XYZ)
-                    > CombatActiveMeleeRouteTargetDriftDistance
-                || combatNavigationTargetInWater != IsEntityInSwimmableWater(target))
-            {
-                LogCd("combat-nav-owner-invalid", 4f,
-                    "la ruta A* retenida ya no corresponde a un objetivo/estado acuático válido; permitiré revalidar desde la posición actual");
-                return false;
-            }
-
-            BlockPos guardCenter = IsGuardWorkProfile() && !IsGuardSkinExcursionActive()
-                ? PatrolCenter() : null;
-            if (guardCenter != null && !InsideGuardRadius(target.Pos.XYZ, guardCenter)) return false;
-
-            ResetCombatZoneNoPathGrace();
-            RecordAutonomyIntent(AutonomyIntent.Combat);
-            LogCd("combat-nav-owner-preserved-" + targetId, 4f,
-                "conservo la ruta A* ya validada hacia el mismo objetivo durante la revalidación; grafo mixto tierra/agua habilitado="
-                + combatNavigationAllowsWaterTraversal + "; pasos acuáticos=" + combatNavigationContainsWaterSteps
-                + "; motivo=" + (reason ?? "validación incremental"));
-            return true;
-        }
-
-        // Guardia en retirada: su ruta compartida pertenece a la evasión táctica, no a
-        // una aproximación de ataque sin ruta. No la cancela la pérdida momentánea del mob
-        // en el escaneo local mientras el seguidor aún está avanzando.
-        bool PreserveActiveGuardThreatRetreatRoute(string reason)
-        {
-            if (comp?.Role != CompanionRole.Guardian || !guardThreatRetreating || !navigating)
-                return false;
-            if (comp.IsHired && coordinatedTaskOwner != AutonomyIntent.Combat) return false;
-
-            RecordAutonomyIntent(AutonomyIntent.Combat);
-            LogCd("guard-threat-retreat-route-preserved", 4f,
-                "conservo la ruta de retirada táctica ya activa; no la confundo con una búsqueda de ataque sin ruta: "
-                + (reason ?? "retirada vigente"));
-            return true;
-        }
-
-        // La presencia de un hostil no equivale a una ruta de ataque. La ventana solo
-        // retiene Combat brevemente; al agotarse cede el turno y permite reintentar A*.
-        bool HoldCombatForUnreachableThreat(string reason, string logKey, bool wakeOnClaim = false,
-            bool stopNavigation = true, bool clearHeld = true, bool preserveWorkState = false,
-            long threatEntityId = 0L)
-        {
-            // WaterEscape usa el mismo ejecutor, pero conserva la prioridad de salida.
-            if (waterEscapeRouteActive || waterExitSearchActive
-                || coordinatedTaskOwner == AutonomyIntent.WaterEscape) return false;
-
-            long nowMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
-            if (combatZoneNoPathThreatEntityId != threatEntityId
-                && (combatZoneNoPathGraceActive || nowMs < combatZoneRetryAtMs))
-                ResetCombatZoneNoPathGrace();
-            combatZoneNoPathThreatEntityId = threatEntityId;
-            if (nowMs < combatZoneRetryAtMs) return false;
-
-            if (sleeping && !wakeOnClaim)
-            {
-                LogCd(logKey + "-sleep", 20f,
-                    "sigo dormido: hay una amenaza sin ruta de ataque confirmada; no despertaré para perseguirla a ciegas");
-                return false;
-            }
-
-            bool firstNoPathTick = !combatZoneNoPathGraceActive;
-            if (firstNoPathTick)
-            {
-                combatZoneNoPathGraceActive = true;
-                combatZoneNoPathSinceMs = nowMs;
-            }
-
-            long elapsed = nowMs - combatZoneNoPathSinceMs;
-            if (elapsed >= 0L && elapsed < 2500L && comp?.IsHired == true
-                && TaskCoordinatorTryClaim(AutonomyIntent.Combat, reason))
-            {
-                bool navigationAlreadyStopped = false;
-                if (!fighting)
-                {
-                    fighting = true;
-                    if (sleeping && wakeOnClaim) WakeUp();
-                    if (!preserveWorkState && job == Job.Skin && skinTarget != null)
-                    {
-                        SetHeld(null);
-                        StopNav();
-                        navigationAlreadyStopped = true;
-                        LogCd(logKey + "-suspend-skin", 5f,
-                            "pauso el desollado durante la revalidación defensiva; conservaré cadáver y progreso");
-                    }
-                    else if (!preserveWorkState && job != Job.None)
-                    {
-                        ResetJob();
-                        navigationAlreadyStopped = true;
-                    }
-                    if (wakeOnClaim) MaintainOffhandItem();
-                }
-
-                CancelBowDraw();
-                if (clearHeld) SetHeld(null);
-                if (stopNavigation && firstNoPathTick && !navigationAlreadyStopped) StopNav();
-                RecordAutonomyIntent(AutonomyIntent.Combat);
-                LogCd(logKey, 1f,
-                    "hay hostiles presentes, pero todavía no hay una ruta A* de ataque validada; revalido durante una ventana limitada");
-                return true;
-            }
-
-            combatZoneRetryAtMs = nowMs + 8000L;
-            combatZoneNoPathGraceActive = false;
-            combatZoneNoPathSinceMs = 0L;
-            LogCd("combat-no-route-release", 2f,
-                "libero temporalmente Combat: no hay una ruta de ataque validada; volveré a comprobar los hostiles tras el enfriamiento");
-            return false;
-        }
-
-        void ResetCombatZoneNoPathGrace()
-        {
-            combatZoneNoPathGraceActive = false;
-            combatZoneNoPathSinceMs = 0L;
-            combatZoneRetryAtMs = 0L;
-            combatZoneNoPathThreatEntityId = 0L;
-        }
-
-        void CacheTemporarilyUnengageableCombatTarget(Entity target, long retryMs)
+        void CacheTemporarilyUnengageableCombatTarget(Entity target, long retryMs,
+            BlockPos guardCenter, bool searchComplete = false,
+            Vec3d localCenter = null, double localRadius = 0d)
         {
             if (target == null) return;
             long nowMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
-            BlockPos guardCenter = comp != null && comp.Role == CompanionRole.Guardian
-                && comp.GuardianMode == CompanionGuardianMode.Guard && comp.Order == CompanionOrder.Work
-                && !IsGuardSkinExcursionActive() ? PatrolCenter() : null;
-            combatPathCache.TryGetValue(target.EntityId, out CombatPathCacheEntry previous);
+            bool hasPreviousInSameContext = combatPathCache.TryGetValue(target.EntityId,
+                out CombatPathCacheEntry previous)
+                && !previous.Safe
+                && CombatPathContextMatches(previous, guardCenter, localCenter, localRadius);
             combatPathCache[target.EntityId] = new CombatPathCacheEntry
             {
                 Safe = false,
                 TargetPosition = target.Pos.XYZ.Clone(),
-                TargetInWater = IsEntityInSwimmableWater(target),
+                SearchOrigin = entity?.Pos?.XYZ?.Clone(),
                 RadiusConstrained = guardCenter != null,
                 RadiusCenterX = guardCenter?.X ?? 0,
                 RadiusCenterY = guardCenter?.Y ?? 0,
                 RadiusCenterZ = guardCenter?.Z ?? 0,
                 GuardRadius = guardCenter != null ? comp.GuardianRadius : 0f,
-                FailureCount = Math.Max(1, previous.FailureCount),
+                LocalRadiusConstrained = localCenter != null && localRadius > 0d,
+                LocalCenterX = localCenter?.X ?? 0d,
+                LocalCenterY = localCenter?.Y ?? 0d,
+                LocalCenterZ = localCenter?.Z ?? 0d,
+                LocalRadius = localRadius,
+                AStarSearchComplete = searchComplete,
+                FailureCount = hasPreviousInSameContext ? Math.Max(1, previous.FailureCount + 1) : 1,
                 RetryAtMs = nowMs + retryMs
             };
         }

@@ -5,8 +5,8 @@
   "authors": [
     "Nilsson"
   ],
-  "description": "Companions with public 0.12.63 shared neural decision learning, persistent personal memories, route-validated Guard combat, bounded bowless melee approach, shared land/water A* navigation, Wade-first deep-water escape with a validated WaterLeap fallback.",
-  "version": "0.12.63-bowless-watercombat-astaraware-waterwadepriority-test10",
+  "description": "Companions 0.12.65 appearance UI revision based on 0.12.64 Mod Support + Bag Slot + Hand Resync. After first successful hire, opens a one-time appearance prompt; appearance and name can be finalized once. Adds a persistent clothing/accessories interface backed by the companion seraph inventory. No new combat, coordinator, navigation, or neural-learning changes.",
+  "version": "0.12.65-appearance-ui5",
   "side": "Universal",
   "requiredOnClient": true,
   "requiredOnServer": true,

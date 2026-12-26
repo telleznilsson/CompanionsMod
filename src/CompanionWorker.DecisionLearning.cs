@@ -10,7 +10,19 @@ namespace CompanionsMod
 {
     public partial class CompanionWorker
     {
-        const int DecisionLearningFeatureCount = 55;
+        const int DecisionLearningFeatureCount = 80;
+        const int DecisionLearningWorldContextStart = 59;
+        const int DecisionLearningWorldContextCount = 21;
+        const long DecisionLearningWorldContextCacheMs = 500L;
+
+        sealed class CachedWorldLearningContext
+        {
+            public long ExpiresAtMs;
+            public float[] Features;
+        }
+
+        readonly Dictionary<(int dimension, int x, int y, int z), CachedWorldLearningContext> worldLearningContextCache =
+            new Dictionary<(int dimension, int x, int y, int z), CachedWorldLearningContext>();
         const int DecisionLearningAgentContextStart = 45;
         const int DecisionLearningAgentContextCount = 10;
         const long DecisionLearningAgentContextRefreshMs = 2000L;
@@ -30,12 +42,27 @@ namespace CompanionsMod
         DecisionLearningAction lastCombatLearningOutcomeAction = DecisionLearningAction.Other;
         DecisionLearningOutcome lastCombatLearningOutcome = DecisionLearningOutcome.Unresolved;
 
+        // Supervisor contextual: solo usa resultados atribuibles a disparos reales contra
+        // el mismo objetivo. El cambio a melee permanece sticky durante ese encuentro.
+        long combatSupervisorTargetId;
+        long combatSupervisorEngagementGeneration;
+        long combatSupervisorLastTargetSeenMs = -1L;
+        int combatSupervisorConsecutiveBowMisses;
+        long combatSupervisorLastBowMissMs = -1L;
+        long combatSupervisorLastProcessedBowShotMs = -1L;
+        long combatSupervisorEquipmentRefreshAtMs = -1L;
+        float combatSupervisorArrowStockFeature;
+        float combatSupervisorBowDurabilityFeature;
+        float combatSupervisorMeleeDurabilityFeature;
+
         sealed class PendingBowAimShot
         {
             public Entity Projectile;
             public Entity Target;
             public long TargetEntityId;
             public long DeadlineMs;
+            public long LaunchedAtMs;
+            public long SupervisorGeneration;
             public float[] Features;
         }
         readonly Dictionary<long, PendingBowAimShot> pendingBowAimShots =
@@ -65,7 +92,7 @@ namespace CompanionsMod
             double hazardDensity = 0d, double liquidDensity = 0d,
             double ownHealth = 1d, double targetHealth = 0.5d,
             double ownSpeed = 0d, double targetSpeed = 0d,
-            double actionQuality = 0.5d)
+            double actionQuality = 0.5d, Vec3d worldContextPosition = null)
         {
             var features = new float[DecisionLearningFeatureCount];
             FillDecisionFeatures(features, domain, action, distance, verticalDelta, terrainRisk,
@@ -73,7 +100,7 @@ namespace CompanionsMod
                 pathConfirmed, supportConfidence, recentFailures, targetKind,
                 targetClosingSpeed, targetVerticalSpeed, targetStrafeSpeed,
                 awarenessCoverage, hazardDensity, liquidDensity, ownHealth,
-                targetHealth, ownSpeed, targetSpeed, actionQuality);
+                targetHealth, ownSpeed, targetSpeed, actionQuality, worldContextPosition);
             return features;
         }
 
@@ -87,7 +114,7 @@ namespace CompanionsMod
             double hazardDensity = 0d, double liquidDensity = 0d,
             double ownHealth = 1d, double targetHealth = 0.5d,
             double ownSpeed = 0d, double targetSpeed = 0d,
-            double actionQuality = 0.5d)
+            double actionQuality = 0.5d, Vec3d worldContextPosition = null)
         {
             if (features == null || features.Length < DecisionLearningFeatureCount) return;
             Array.Clear(features, 0, features.Length);
@@ -130,6 +157,124 @@ namespace CompanionsMod
             RefreshDecisionLearningAgentContext();
             for (int i = 0; i < DecisionLearningAgentContextCount; i++)
                 features[DecisionLearningAgentContextStart + i] = decisionLearningAgentContext[i];
+
+            // La percepción semántica es común a todos los dominios: trabajo, navegación,
+            // combate, supervivencia y diálogo observan el mismo mundo verificado.
+            ApplyWorldAwarenessLearningFeatures(features, worldContextPosition ?? entity?.Pos?.XYZ);
+        }
+
+        float[] GetWorldAwarenessLearningFeatures(Vec3d position)
+        {
+            if (position == null || entity?.Pos == null || sapi?.World == null
+                || worldAwareness == null || !worldAwarenessLoaded)
+                return null;
+
+            long now = sapi.World.ElapsedMilliseconds;
+            int x0 = (int)Math.Floor(position.X);
+            int y0 = (int)Math.Floor(position.Y);
+            int z0 = (int)Math.Floor(position.Z);
+            var key = (entity.Pos.Dimension, x0, y0, z0);
+            if (worldLearningContextCache.TryGetValue(key, out CachedWorldLearningContext cached)
+                && cached.Features != null && now < cached.ExpiresAtMs)
+                return cached.Features;
+
+            const int radius = 2;
+            const int sampleCount = (radius * 2 + 1) * (radius * 2 + 1);
+            int observed = 0;
+            double fresh = 0d, salt = 0d, lakes = 0d, depth = 0d, hazard = 0d;
+            double vegetation = 0d, trees = 0d, grass = 0d, constructed = 0d;
+            double walls = 0d, obstruction = 0d, holes = 0d, uphill = 0d, downhill = 0d;
+            double cliffs = 0d, mountains = 0d, connectors = 0d, support = 0d;
+            double overhead = 0d, roughness = 0d;
+            double minRegionalSurface = double.MaxValue, maxRegionalSurface = double.MinValue;
+            int regionalSurfaceCount = 0, steepRegionalColumns = 0;
+            for (int dx = -radius; dx <= radius; dx++)
+            for (int dz = -radius; dz <= radius; dz++)
+            {
+                TerrainColumn column = ReadTerrainColumn(x0 + dx, y0, z0 + dz);
+                if (!column.Observed) continue;
+                observed++;
+                if (column.FreshWater) fresh++;
+                if (column.SaltWater || column.Shape == TerrainShape.Sea) salt++;
+                if (column.Shape == TerrainShape.Lake) lakes++;
+                depth += Math.Min(1d, column.WaterDepth / 6d);
+                if (column.Hazard) hazard++;
+                if (column.Vegetation) vegetation++;
+                if (column.Tree) trees++;
+                if (column.Grass) grass++;
+                if (column.Constructed) constructed++;
+                if (column.Wall) walls++;
+                if (column.SolidObstruction) obstruction++;
+                if (column.Shape == TerrainShape.Hole) holes++;
+                uphill += column.Uphill;
+                downhill += column.Downhill;
+                if (column.Shape == TerrainShape.Cliff) cliffs++;
+                if (column.Shape == TerrainShape.Mountain) mountains++;
+                if (column.Connector) connectors++;
+                if (column.HasSurface)
+                {
+                    support++;
+                    regionalSurfaceCount++;
+                    minRegionalSurface = Math.Min(minRegionalSurface, column.SurfaceY);
+                    maxRegionalSurface = Math.Max(maxRegionalSurface, column.SurfaceY);
+                }
+                if (column.Shape == TerrainShape.Cliff || column.Shape == TerrainShape.Mountain
+                    || column.Uphill + column.Downhill >= 0.65d) steepRegionalColumns++;
+                if (column.OverheadBlocked) overhead++;
+                roughness += column.Roughness;
+            }
+
+            float[] semantic = new float[DecisionLearningWorldContextCount];
+            // La primera entrada mide cobertura verificada; las restantes son densidades
+            // condicionadas a columnas observadas. Desconocido nunca equivale a vacío.
+            semantic[0] = observed / (float)sampleCount;
+            if (observed > 0)
+            {
+                double inverse = 1d / observed;
+                semantic[1] = NormalizeLearning(fresh * inverse);
+                semantic[2] = NormalizeLearning(salt * inverse);
+                semantic[3] = NormalizeLearning(lakes * inverse);
+                semantic[4] = NormalizeLearning(depth * inverse);
+                semantic[5] = NormalizeLearning(hazard * inverse);
+                semantic[6] = NormalizeLearning(vegetation * inverse);
+                semantic[7] = NormalizeLearning(trees * inverse);
+                semantic[8] = NormalizeLearning(grass * inverse);
+                semantic[9] = NormalizeLearning(constructed * inverse);
+                semantic[10] = NormalizeLearning(walls * inverse);
+                semantic[11] = NormalizeLearning(obstruction * inverse);
+                semantic[12] = NormalizeLearning(holes * inverse);
+                semantic[13] = NormalizeLearning(uphill * inverse);
+                semantic[14] = NormalizeLearning(downhill * inverse);
+                semantic[15] = NormalizeLearning(cliffs * inverse);
+                double regionalRelief = regionalSurfaceCount > 1
+                    ? Math.Max(0d, maxRegionalSurface - minRegionalSurface) : 0d;
+                // La señal regional complementa la clasificación local para reconocer
+                // una zona montañosa aunque la columna del NPC esté en una ladera suave.
+                double regionalMountain = NormalizeLearning((regionalRelief - 3.5d) / 8d)
+                    * NormalizeLearning(steepRegionalColumns / 8d);
+                semantic[16] = NormalizeLearning(Math.Max(mountains * inverse, regionalMountain));
+                semantic[17] = NormalizeLearning(connectors * inverse);
+                semantic[18] = NormalizeLearning(support * inverse);
+                semantic[19] = NormalizeLearning(overhead * inverse);
+                semantic[20] = NormalizeLearning(Math.Max(roughness * inverse, regionalRelief / 12d));
+            }
+            if (worldLearningContextCache.Count >= 512) worldLearningContextCache.Clear();
+            worldLearningContextCache[key] = new CachedWorldLearningContext
+            {
+                Features = semantic,
+                ExpiresAtMs = now + DecisionLearningWorldContextCacheMs
+            };
+            return semantic;
+        }
+
+        void ApplyWorldAwarenessLearningFeatures(float[] features, Vec3d position)
+        {
+            if (features == null || features.Length < DecisionLearningFeatureCount) return;
+            int start = DecisionLearningWorldContextStart;
+            Array.Clear(features, start, DecisionLearningWorldContextCount);
+            float[] semantic = GetWorldAwarenessLearningFeatures(position);
+            if (semantic != null)
+                Array.Copy(semantic, 0, features, start, DecisionLearningWorldContextCount);
         }
 
         float[] BuildDialogueDecisionFeatures(DecisionLearningAction action, IServerPlayer owner,
@@ -168,6 +313,7 @@ namespace CompanionsMod
             RefreshDecisionLearningAgentContext();
             for (int i = 0; i < DecisionLearningAgentContextCount; i++)
                 features[DecisionLearningAgentContextStart + i] = decisionLearningAgentContext[i];
+            ApplyWorldAwarenessLearningFeatures(features, entity?.Pos?.XYZ);
             return features;
         }
 
@@ -180,22 +326,6 @@ namespace CompanionsMod
                 out _, out confidence)) return false;
             learning.NotePrediction(features, 0d);
             return true;
-        }
-
-        void InvalidateDecisionLearningRangedKitContext(bool hasCompatibleBowAndAmmo)
-        {
-            if (!decisionLearningAgentContextReady) return;
-            bool cachedRangedKit = decisionLearningAgentContext[9] >= 0.5f;
-            if (cachedRangedKit == hasCompatibleBowAndAmmo) return;
-
-            // El índice 54 (contexto 45 + 9) ya representa arco y munición compatibles.
-            // Si se rompe el arco o se agota/cambia la munición, no esperar el refresco
-            // amortizado de 2 s: la siguiente predicción debe usar el equipo real.
-            decisionLearningAgentContextReady = false;
-            decisionLearningAgentContextRefreshAtMs = 0L;
-            LogCd("decision-learning-ranged-kit-refresh", 3f,
-                "actualizo el contexto neuronal del equipo a "
-                + (hasCompatibleBowAndAmmo ? "arco + munición compatible" : "combate sin equipo de distancia"));
         }
 
         void RefreshDecisionLearningAgentContext()
@@ -315,10 +445,6 @@ namespace CompanionsMod
 
         bool HasNavigationLearningForEdge(StepKind kind, double verticalDelta)
         {
-            // WaterLeap se evalúa mediante el canal NavigationWaterTransition que ya
-            // consulta GetWaterTransitionSearchPenalty; no debe recibir además una
-            // penalización genérica Walk/Leap con una semántica distinta.
-            if (kind == StepKind.WaterLeap) return false;
             DecisionLearningAction action = kind == StepKind.Leap ? DecisionLearningAction.Leap
                 : kind == StepKind.ClimbUp || kind == StepKind.ClimbDown ? DecisionLearningAction.Climb
                 : kind == StepKind.Door ? DecisionLearningAction.Door
@@ -344,16 +470,36 @@ namespace CompanionsMod
             return true;
         }
 
-        // A* puede inspeccionar miles de aristas en una sola búsqueda. La red comparte
-        // parámetros con todos los dominios, pero no debe ejecutarse millones de veces
-        // dentro del bucle de expansión. Esta caché limita la inferencia a una evaluación
-        // representativa por acción de navegación y búsqueda (Walk, Leap, Climb, Door).
-        // Los bloqueos, la legalidad, los costes geométricos y TerrainEdgePenalty siguen
-        // evaluándose por arista; solo el término neuronal se amortiza por acción.
+        // A* mantiene un máximo de 48 inferencias distintas por búsqueda. La clave
+        // incluye el vector completo de entrada, no solo la etiqueta del terreno: distancia,
+        // pendiente, apoyo, riesgo, estado del NPC, dominio/acción y las 21 señales semánticas.
+        // La cuantización solo agrupa variaciones numéricas pequeñas dentro de un mismo cubo.
         sealed class NavigationLearningSearchCache
         {
-            public readonly double[] Penalties = new double[4];
-            public readonly bool[] Evaluated = new bool[4];
+            public readonly Dictionary<ulong, double> Penalties = new Dictionary<ulong, double>();
+            public const int MaxEvaluations = 48;
+        }
+
+        static ulong GetDecisionLearningFeatureCacheKey(float[] features)
+        {
+            unchecked
+            {
+                const ulong offsetBasis = 14695981039346656037UL;
+                const ulong prime = 1099511628211UL;
+                ulong hash = offsetBasis;
+                int count = Math.Min(DecisionLearningFeatureCount, features?.Length ?? 0);
+                for (int i = 0; i < count; i++)
+                {
+                    // Los vectores de decisión están normalizados a [0,1]. Seis bits
+                    // reducen alias entre valores distintos y aún agrupan ruido mínimo.
+                    byte quantized = (byte)Math.Round(NormalizeLearning(features[i]) * 63d);
+                    hash ^= quantized;
+                    hash *= prime;
+                }
+                hash ^= (byte)count;
+                hash *= prime;
+                return hash;
+            }
         }
 
         double GetNavigationSearchRiskPenalty(NavigationLearningSearchCache cache,
@@ -362,18 +508,21 @@ namespace CompanionsMod
             if (cache == null || !HasNavigationLearningForEdge(edge.Kind,
                 edge.Surface - from.Surface)) return 0d;
 
-            int actionIndex = edge.Kind == StepKind.Leap ? 1
-                : edge.Kind == StepKind.ClimbUp || edge.Kind == StepKind.ClimbDown ? 2
-                : edge.Kind == StepKind.Door ? 3 : 0;
-            if (cache.Evaluated[actionIndex]) return cache.Penalties[actionIndex];
-
-            // Marcar antes de construir el vector: incluso si la confianza contextual
-            // aún no permite predecir, no repetimos el mismo trabajo en cada arista.
-            cache.Evaluated[actionIndex] = true;
+            TerrainColumn observedContext = ReadTerrainColumn(edge.X, edge.Y, edge.Z);
+            // A* nunca interpreta una columna desconocida como despejada ni usa una
+            // predicción generada con ausencia total de observaciones.
+            if (!observedContext.Observed) return 0d;
+            Vec3d destination = new Vec3d(edge.X + 0.5d, edge.Y, edge.Z + 0.5d);
+            if (GetWorldAwarenessLearningFeatures(destination) == null) return 0d;
             float[] features = BuildNavigationEdgeLearningFeatures(from, edge);
-            cache.Penalties[actionIndex] = features == null
-                ? 0d : GetLearnedRiskPenalty(features, maximumPenalty);
-            return cache.Penalties[actionIndex];
+            if (features == null) return 0d;
+            ulong key = GetDecisionLearningFeatureCacheKey(features);
+            if (cache.Penalties.TryGetValue(key, out double cachedPenalty)) return cachedPenalty;
+            if (cache.Penalties.Count >= NavigationLearningSearchCache.MaxEvaluations) return 0d;
+
+            double penalty = GetLearnedRiskPenalty(features, maximumPenalty);
+            cache.Penalties[key] = penalty;
+            return penalty;
         }
 
         double GetLearnedRiskPenalty(float[] features, double maximumPenalty)
@@ -491,7 +640,7 @@ namespace CompanionsMod
                 horizontal, vertical, risk, gap, 0, 24d, false, 16d,
                 Math.Max(0d, vertical), terrain.Standable && terrain.Supported,
                 terrain.Supported ? 0.85d : 0.15d,
-                pathFailStreak, 0d);
+                pathFailStreak, 0d, worldContextPosition: new Vec3d(edge.X + 0.5d, edge.Y, edge.Z + 0.5d));
             GetDecisionEdgeAwareness(edge.X, edge.Y, edge.Z,
                 out float awarenessCoverage, out float hazardDensity, out float liquidDensity);
             navigationDecisionScratchFeatures[37] = awarenessCoverage;
@@ -557,7 +706,7 @@ namespace CompanionsMod
                 terrainRisk, 0d, threats, nearestThreat, false, nearestAlly,
                 Math.Max(0d, target.Y - origin.Y), false,
                 destination.Supported ? Math.Max(support, 0.75d) : Math.Min(support, 0.2d),
-                pathFailStreak, 0d);
+                pathFailStreak, 0d, worldContextPosition: target);
             GetDecisionEdgeAwareness((int)Math.Floor(target.X), (int)Math.Floor(target.Y),
                 (int)Math.Floor(target.Z), out float coverage, out float hazards, out float liquids);
             features[37] = coverage;
@@ -581,26 +730,25 @@ namespace CompanionsMod
             double dz = destination.Z - fromPosition.Z;
             double horizontal = Math.Sqrt(dx * dx + dz * dz);
             double rawVertical = destination.Y - fromPosition.Y;
-            // Las características se cuantizan igual que las 27 clases de caché:
-            // así una predicción reutilizada representa exactamente la misma entrada.
+            // La transición conserva sus tres bandas de profundidad/desnivel; la caché
+            // añade además la clase semántica verificada de la celda destino.
             double vertical = rawVertical > 0.35d ? 1d : rawVertical < -0.35d ? -1d : 0d;
-            double sourceDepth = fromDepth <= 0 ? 0d : fromDepth <= 1 ? 1d : 2d;
+            double sourceDepth = fromDepth <= 1 ? 1d : 2d;
             double destinationDepth = !destinationWater ? 0d : toDepth <= 1 ? 1d : 2d;
-            // El mismo contexto de origen se usa durante la búsqueda (antes de moverse)
-            // y al preparar la ruta. Así la caché por clase de transición no reutiliza
-            // una predicción calculada para una celda ajena a las demás aristas.
-            int x = (int)Math.Floor(entity.Pos.X);
-            int y = (int)Math.Floor(entity.Pos.Y + 0.001d);
-            int z = (int)Math.Floor(entity.Pos.Z);
+            // La transición se evalúa sobre la celda de destino, igual que las demás
+            // aristas de A*. El contexto debe describir el lugar al que se intenta entrar,
+            // tanto durante la búsqueda como al registrar el resultado ejecutado.
+            int x = (int)Math.Floor(destination.X);
+            int y = (int)Math.Floor(destination.Y + 0.001d);
+            int z = (int)Math.Floor(destination.Z);
             GetDecisionEdgeAwareness(x, y, z,
                 out float coverage, out float hazards, out float liquids);
-            double transitionRisk = (sourceDepth >= 2 ? 0.12d : sourceDepth <= 0 ? 0.06d : 0.04d)
+            double transitionRisk = (sourceDepth >= 2 ? 0.12d : 0.04d)
                 + (destinationWater && destinationDepth >= 2 ? 0.10d : 0d)
                 + (vertical > 0d ? 0.12d : 0d)
                 + (shoreExit ? 0.08d : 0d);
             double depthChange = Math.Abs(destinationDepth - sourceDepth);
             double quality = shoreExit ? 0.90d
-                : sourceDepth <= 0 ? 0.62d
                 : destinationDepth <= 1 ? 0.72d : 0.55d;
 
             float[] features = BuildDecisionFeatures(
@@ -613,36 +761,41 @@ namespace CompanionsMod
                 destinationDepth * 8d,
                 0d, 0d, 0d, coverage, hazards, liquids,
                 GetOwnHealthFraction(), 0.5d, GetOwnHorizontalSpeedFeature(), 0d,
-                quality);
+                quality, destination);
             return features;
         }
 
         double GetWaterTransitionSearchPenalty(NodeRec from, NodeRec to)
         {
-            if (from == null || to == null || (!from.Water && !to.Water)
+            if (from == null || to == null || !from.Water
                 || !HasDecisionLearningExperience(DecisionLearningDomain.Navigation,
                     DecisionLearningAction.NavigationWaterTransition)) return 0d;
 
-            // 0 = suelo seco, 1 = agua somera, 2 = agua profunda.
-            // Así el aprendizaje también puede puntuar la entrada tierra->agua,
-            // sin confundirla con una transición que comienza ya nadando.
-            int fromDepthBucket = !from.Water ? 0 : from.WaterDepth <= 1 ? 1 : 2;
+            int fromDepthBucket = from.WaterDepth <= 1 ? 0 : 1;
             int toDepthBucket = !to.Water ? 0 : to.WaterDepth <= 1 ? 1 : 2;
             int verticalBucket = to.Surface > from.Surface + 0.35d ? 2
                 : to.Surface < from.Surface - 0.35d ? 0 : 1;
-            int cacheIndex = (fromDepthBucket * 3 + toDepthBucket) * 3 + verticalBucket;
-            if (cacheIndex < 0 || cacheIndex >= waterExitLearningPenaltyCache.Length) return 0d;
-            if (waterExitLearningPenaltyEvaluated[cacheIndex])
-                return waterExitLearningPenaltyCache[cacheIndex];
+            int transitionClass = (fromDepthBucket * 3 + toDepthBucket) * 3 + verticalBucket;
 
             Vec3d fromPosition = new Vec3d(from.X + 0.5d, from.Surface, from.Z + 0.5d);
             Vec3d destination = new Vec3d(to.X + 0.5d, to.Surface, to.Z + 0.5d);
+            TerrainColumn destinationContext = ReadTerrainColumn(to.X, to.Y, to.Z);
+            // Una celda no observada no aporta contexto semántico verificable; no
+            // reutilizamos una predicción de otra zona ni convertimos el desconocido en vacío.
+            if (!destinationContext.Observed) return 0d;
+            if (GetWorldAwarenessLearningFeatures(destination) == null) return 0d;
             float[] features = BuildWaterTransitionLearningFeatures(fromPosition,
-                from.Water ? from.WaterDepth : 0, destination, to.WaterDepth, to.Water,
+                from.WaterDepth, destination, to.WaterDepth, to.Water,
                 !to.Water, waterExitFailureStreak);
-            double penalty = features == null ? 0d : GetLearnedRiskPenalty(features, 0.75d);
-            waterExitLearningPenaltyCache[cacheIndex] = penalty;
-            waterExitLearningPenaltyEvaluated[cacheIndex] = true;
+            if (features == null) return 0d;
+            ulong cacheKey = GetDecisionLearningFeatureCacheKey(features);
+            if (waterExitLearningPenaltyCache.TryGetValue(cacheKey, out double cachedPenalty))
+                return cachedPenalty;
+            if (waterExitLearningPenaltyCache.Count >= NavigationLearningSearchCache.MaxEvaluations)
+                return 0d;
+
+            double penalty = GetLearnedRiskPenalty(features, 0.75d);
+            waterExitLearningPenaltyCache[cacheKey] = penalty;
             return penalty;
         }
 
@@ -670,7 +823,7 @@ namespace CompanionsMod
                         waterFeatures = BuildDecisionFeatures(DecisionLearningDomain.Navigation,
                             DecisionLearningAction.NavigationWaterTransition, 0d, 0d,
                             0.5d, 0d, 0, 24d, false, 1d, 0d, false,
-                            0.5d, waterExitFailureStreak, 0d);
+                            0.5d, waterExitFailureStreak, 0d, worldContextPosition: step.Target);
                     navigationLearningRoute.Add(waterFeatures);
                     previous = step.Target;
                     continue;
@@ -696,7 +849,7 @@ namespace CompanionsMod
                     action, horizontal, vertical, risk, gap, 0, 24d, false,
                     16d, Math.Max(0d, vertical), terrain.Standable && terrain.Supported,
                     terrain.Supported ? 0.85d : 0.15d,
-                    pathFailStreak, 0d);
+                    pathFailStreak, 0d, worldContextPosition: step.Target);
                 GetDecisionEdgeAwareness(x, y, z,
                     out float coverage, out float hazards, out float liquids);
                 features[37] = coverage;
@@ -883,6 +1036,7 @@ namespace CompanionsMod
                 GetTargetHealthFraction(foe), GetOwnHorizontalSpeedFeature(),
                 GetTargetSpeedFeature(foe), lineOfSight ? 0.85d : 0.15d);
             ApplyCombatEnvironmentLearningFeatures(features, entity?.Pos?.XYZ, action, lineOfSight);
+            ApplyCombatSupervisorLearningFeatures(features);
             return features;
         }
 
@@ -915,15 +1069,23 @@ namespace CompanionsMod
         {
             if (selectedAttacker == null || previousFocus == null
                 || selectedAttacker.EntityId == previousFocus.EntityId) return;
+            bool selectedWasRecentAttacker = comp?.IsRecentCombatAttacker(selectedAttacker) == true;
+            bool previousWasRecentAttacker = comp?.IsRecentCombatAttacker(previousFocus) == true;
             float[] attackerFeatures = BuildCombatTargetPriorityFeatures(
-                selectedAttacker, previousFocus, true);
+                selectedAttacker, previousFocus, selectedWasRecentAttacker);
             float[] previousFeatures = BuildCombatTargetPriorityFeatures(
-                previousFocus, selectedAttacker, false);
-            // La selección de un atacante no confirma todavía que la elección sea buena.
-            // El rival anterior ni siquiera fue ejecutado como alternativa en ese contexto.
-            // Registrar la procedencia sin convertir una preferencia táctica en éxito/fallo.
-            RecordDecisionOutcome(attackerFeatures, DecisionLearningOutcome.Unresolved);
-            RecordDecisionOutcome(previousFeatures, DecisionLearningOutcome.NotExecuted);
+                previousFocus, selectedAttacker, previousWasRecentAttacker);
+
+            // Este método solo se invoca cuando el selector rompe el foco para atender
+            // a un atacante que acaba de causar daño y está dentro del radio inmediato.
+            // Es una decisión de prioridad defensiva observada, no una predicción de
+            // muerte/daño: el atacante reciente es la elección preferida y el foco que
+            // se pospone es la alternativa de menor urgencia en el mismo contexto.
+            // Antes ambos ejemplos se guardaban como Unresolved/NotExecuted; por ello
+            // la acción Target acumulaba historial, pero jamás alcanzaba muestras para
+            // que la red pudiera evaluar la prioridad entre atacantes.
+            RecordDecisionOutcome(attackerFeatures, DecisionLearningOutcome.Success);
+            RecordDecisionOutcome(previousFeatures, DecisionLearningOutcome.DecisionFailure, 0.30f);
         }
 
         void RecordCombatTargetPriorityOutcomeOnce(Entity selectedAttacker, Entity previousFocus)
@@ -944,9 +1106,17 @@ namespace CompanionsMod
         {
             if (candidate == null || !HasDecisionLearningExperience(
                 DecisionLearningDomain.Combat, DecisionLearningAction.CombatTargetPriority)) return 0d;
+            bool candidateRecentlyAttacked = comp?.IsRecentCombatAttacker(candidate) == true;
+            bool competitorRecentlyAttacked = comp?.IsRecentCombatAttacker(competingTarget) == true;
+            // El modelo se entrenó con pares donde al menos un rival produjo daño
+            // reciente. No extrapolar esa etiqueta a dos enemigos sin ese contexto:
+            // ante amenazas ordinarias conserva el selector táctico determinista.
+            if (!candidateRecentlyAttacked && !competitorRecentlyAttacked) return 0d;
             float[] features = BuildCombatTargetPriorityFeatures(candidate, competingTarget,
-                comp?.IsRecentCombatAttacker(candidate) == true);
-            return features == null ? 0d : GetLearnedRiskPenalty(features, 3.5d);
+                candidateRecentlyAttacked);
+            // La red solo desempata entre atacantes ya validados como hostiles recientes;
+            // su influencia está acotada para no desplazar una amenaza claramente más urgente.
+            return features == null ? 0d : GetLearnedRiskPenalty(features, 1.25d);
         }
 
         float[] BuildCombatPositionLearningFeatures(Entity foe, DecisionLearningAction action,
@@ -983,9 +1153,142 @@ namespace CompanionsMod
                 GetTargetSpeedFeature(foe),
                 (action == DecisionLearningAction.Bow || action == DecisionLearningAction.CombatBowAim)
                     ? (lineOfSight ? 0.95d : 0.05d)
-                    : (lineOfSight ? 0.85d : 0.15d));
+                    : (lineOfSight ? 0.85d : 0.15d), position);
             ApplyCombatEnvironmentLearningFeatures(features, position, action, lineOfSight);
+            ApplyCombatSupervisorLearningFeatures(features);
             return features;
+        }
+
+        void ApplyCombatSupervisorLearningFeatures(float[] features)
+        {
+            if (features == null || features.Length < DecisionLearningFeatureCount) return;
+
+            // Los inventarios no se recorren por cada posición candidata de A*. El estado
+            // de equipo se refresca como máximo una vez por segundo; la racha de flechas,
+            // que sí cambia por proyectil, permanece actual en cada vector de combate.
+            long now = sapi?.World?.ElapsedMilliseconds ?? 0L;
+            if (combatSupervisorConsecutiveBowMisses > 0
+                && combatSupervisorLastBowMissMs >= 0L
+                && (now < combatSupervisorLastBowMissMs
+                    || now - combatSupervisorLastBowMissMs > 45000L))
+            {
+                combatSupervisorConsecutiveBowMisses = 0;
+                combatSupervisorLastBowMissMs = -1L;
+            }
+            if (combatSupervisorEquipmentRefreshAtMs < 0L
+                || now >= combatSupervisorEquipmentRefreshAtMs)
+            {
+                ItemStack bow = FindBowSlot()?.Itemstack;
+                ItemStack melee = FindWeaponSlot()?.Itemstack;
+                InventoryGeneric inventory = comp?.GearInventory;
+                int compatibleArrows = 0;
+                if (bow != null && inventory != null)
+                {
+                    for (int i = 0; i < inventory.Count; i++)
+                    {
+                        ItemStack stack = inventory[i]?.Itemstack;
+                        if (stack == null || stack.StackSize <= 0
+                            || !CompanionGear.IsArrowItem(stack)
+                            || !CompanionGear.AmmoFits(bow, stack)) continue;
+                        compatibleArrows = Math.Min(256, compatibleArrows + stack.StackSize);
+                    }
+                }
+                combatSupervisorArrowStockFeature = NormalizeLearning(compatibleArrows / 64d);
+                combatSupervisorBowDurabilityFeature = GetLearningDurabilityFraction(bow);
+                combatSupervisorMeleeDurabilityFeature = GetLearningDurabilityFraction(melee);
+                combatSupervisorEquipmentRefreshAtMs = now + 1000L;
+            }
+
+            features[55] = combatSupervisorArrowStockFeature;
+            features[56] = combatSupervisorBowDurabilityFeature;
+            features[57] = combatSupervisorMeleeDurabilityFeature;
+            features[58] = NormalizeLearning(combatSupervisorConsecutiveBowMisses / 5d);
+        }
+
+        float GetLearningDurabilityFraction(ItemStack stack)
+        {
+            if (stack?.Collectible == null) return 0f;
+            try
+            {
+                int maximum = stack.Collectible.GetMaxDurability(stack);
+                if (maximum <= 0) return 1f;
+                int remaining = Math.Max(0, stack.Collectible.GetRemainingDurability(stack));
+                return NormalizeLearning(remaining / (double)maximum);
+            }
+            catch
+            {
+                // Un objeto modificado que no expone durabilidad no se declara roto.
+                return 1f;
+            }
+        }
+
+        void RememberCombatSupervisorTarget(Entity target)
+        {
+            long targetId = target?.EntityId ?? 0L;
+            if (targetId == 0L) return;
+            long now = sapi?.World?.ElapsedMilliseconds ?? 0L;
+            bool newTarget = targetId != combatSupervisorTargetId;
+            bool staleEngagement = !newTarget && combatSupervisorLastTargetSeenMs >= 0L
+                && (now < combatSupervisorLastTargetSeenMs
+                    || now - combatSupervisorLastTargetSeenMs > 45000L);
+            if (newTarget || staleEngagement)
+            {
+                combatSupervisorEngagementGeneration++;
+                combatSupervisorConsecutiveBowMisses = 0;
+                combatSupervisorLastBowMissMs = -1L;
+                combatSupervisorLastProcessedBowShotMs = -1L;
+                combatSupervisorTargetId = targetId;
+            }
+            combatSupervisorLastTargetSeenMs = now;
+        }
+
+        void ResetCombatSupervisorState()
+        {
+            if (combatSupervisorTargetId != 0L)
+                combatSupervisorEngagementGeneration++;
+            combatSupervisorTargetId = 0L;
+            combatSupervisorLastTargetSeenMs = -1L;
+            combatSupervisorConsecutiveBowMisses = 0;
+            combatSupervisorLastBowMissMs = -1L;
+            combatSupervisorLastProcessedBowShotMs = -1L;
+        }
+
+
+        void RecordCombatSupervisorBowAimOutcome(long targetId, long launchedAtMs,
+            long supervisorGeneration, DecisionLearningOutcome outcome)
+        {
+            if (targetId == 0L || targetId != combatSupervisorTargetId
+                || supervisorGeneration != combatSupervisorEngagementGeneration) return;
+            // Los proyectiles pueden terminar fuera de orden. Procesar cada resultado en
+            // orden de lanzamiento evita que una flecha antigua que impacte tarde borre o
+            // aumente una racha que ya fue actualizada por un disparo posterior.
+            if (launchedAtMs < combatSupervisorLastProcessedBowShotMs) return;
+            if (outcome != DecisionLearningOutcome.Success
+                && outcome != DecisionLearningOutcome.ExecutionFailure
+                && outcome != DecisionLearningOutcome.WorldBlocked) return;
+            combatSupervisorLastProcessedBowShotMs = launchedAtMs;
+
+            long now = sapi?.World?.ElapsedMilliseconds ?? 0L;
+            // Una flecha que termina mucho después de perder el encuentro puede seguir
+            // entrenando BowAim, pero ya no debe modificar la decisión táctica actual.
+            if (now < launchedAtMs || now - launchedAtMs > 45000L) return;
+            if (outcome == DecisionLearningOutcome.Success)
+            {
+                combatSupervisorConsecutiveBowMisses = 0;
+                combatSupervisorLastBowMissMs = -1L;
+                return;
+            }
+
+            if (combatSupervisorLastBowMissMs >= 0L
+                && now >= combatSupervisorLastBowMissMs
+                && now - combatSupervisorLastBowMissMs > 45000L)
+                combatSupervisorConsecutiveBowMisses = 0;
+            combatSupervisorConsecutiveBowMisses = Math.Min(6,
+                combatSupervisorConsecutiveBowMisses + 1);
+            combatSupervisorLastBowMissMs = now;
+            LogCd("combat-supervisor-bow-ineffective-" + targetId, 5f,
+                "supervisor: resultado de flecha confirmado sin impacto útil; fallos consecutivos atribuibles="
+                + combatSupervisorConsecutiveBowMisses);
         }
 
         float GetOwnHealthFraction()
@@ -1058,13 +1361,17 @@ namespace CompanionsMod
             // Un obstáculo puede mantener al NPC intentando atacar durante cientos de
             // ticks. No convertir cada tick bloqueado en una nueva experiencia idéntica:
             // exigir una ventana entre fallos del mismo objetivo y acción.
-            bool blockedByLineOfSight = combatLearningPendingFeatures.Length > 26
-                && combatLearningPendingFeatures[26] < 0.5f;
+            // El vector común sitúa lineOfSight en el índice 27; el 26 describe
+            // distancia a la amenaza más cercana. Usar el índice correcto evita que
+            // los bloqueos geométricos entren con una ventana de deduplicación corta.
+            bool blockedByLineOfSight = combatLearningPendingFeatures.Length > 27
+                && combatLearningPendingFeatures[27] < 0.5f;
             long duplicateWindowMs = blockedByLineOfSight ? 6000L : 1500L;
             // Repetir el mismo resultado de una misma acción/objetivo dentro de la
-            // ventana no añade evidencia nueva. Se deduplican también bloqueos y rutas
-            // ausentes, pero por su propia categoría: nunca se convierten en fallos
-            // entrenables. Un resultado distinto rompe la secuencia de duplicados.
+            // ventana no añade evidencia nueva. Los bloqueos y rutas ausentes se
+            // deduplican por categoría; solo las causas ambientales de acciones de
+            // combate se entrenan de forma contextual (el resto sigue siendo telemetría).
+            // Un resultado distinto rompe la secuencia de duplicados.
             bool deduplicableOutcome = outcome == DecisionLearningOutcome.DecisionFailure
                 || outcome == DecisionLearningOutcome.ExecutionFailure
                 || outcome == DecisionLearningOutcome.WorldBlocked
@@ -1126,7 +1433,13 @@ namespace CompanionsMod
             // Más impactos atribuibles y una predicción de menor riesgo reducen el cono.
             double learnedReliability = (1d - risk) * confidence;
             double spread = initialSpread * (1d - 0.75d * learnedReliability);
-            return Math.Max(0.008d, Math.Min(initialSpread, spread));
+            spread = Math.Max(0.008d, Math.Min(initialSpread, spread));
+            // La predicción BowAim se aplicaba a la dispersión, pero no se reflejaba en
+            // los contadores del dominio Combat. Eso dejaba d1[pred=0] aunque la red sí
+            // estuviera influyendo en el tiro. Contabilizar aquí solo la inferencia usada.
+            GetDecisionLearning()?.NotePrediction(features,
+                Math.Max(0d, initialSpread - spread));
+            return spread;
         }
 
         void RegisterPendingBowAimShot(Entity projectile, Entity target, float[] features, double flightTicks)
@@ -1155,12 +1468,15 @@ namespace CompanionsMod
                 }
             }
 
+            long launchedAtMs = sapi.World.ElapsedMilliseconds;
             pendingBowAimShots[id] = new PendingBowAimShot
             {
                 Projectile = projectile,
                 Target = target,
                 TargetEntityId = target.EntityId,
-                DeadlineMs = sapi.World.ElapsedMilliseconds + timeoutMs,
+                DeadlineMs = launchedAtMs + timeoutMs,
+                LaunchedAtMs = launchedAtMs,
+                SupervisorGeneration = combatSupervisorEngagementGeneration,
                 Features = (float[])features.Clone()
             };
         }
@@ -1174,6 +1490,8 @@ namespace CompanionsMod
                 ? DecisionLearningOutcome.Success : DecisionLearningOutcome.ExecutionFailure;
             RecordDecisionOutcome(observation.Features, outcome,
                 outcome == DecisionLearningOutcome.Success ? 0f : 0.45f);
+            RecordCombatSupervisorBowAimOutcome(observation.TargetEntityId,
+                observation.LaunchedAtMs, observation.SupervisorGeneration, outcome);
             pendingBowAimShots.Remove(projectile.EntityId);
             LogCd("bow-aim-attributed-" + projectile.EntityId, 1f,
                 outcome == DecisionLearningOutcome.Success
@@ -1199,9 +1517,11 @@ namespace CompanionsMod
                     outcome = DecisionLearningOutcome.WorldBlocked;
                 else if (now >= observation.DeadlineMs)
                 {
-                    // EntityHit sin callback OnHurt suele ser invulnerabilidad/atribución
-                    // ambigua; una flecha que no golpeó ninguna entidad es fallo observable.
-                    outcome = projectile != null && projectile.EntityHit
+                    // EntityHit sin callback OnHurt, o la desaparición de la referencia
+                    // del proyectil, no permiten atribuir con certeza un fallo de puntería.
+                    // Solo un proyectil todavía observable que agotó su tiempo sin impacto
+                    // de entidad cuenta como fallo ejecutado.
+                    outcome = projectile == null || projectile.EntityHit
                         ? DecisionLearningOutcome.Unresolved
                         : DecisionLearningOutcome.ExecutionFailure;
                 }
@@ -1209,6 +1529,8 @@ namespace CompanionsMod
                 if (!outcome.HasValue) continue;
                 RecordDecisionOutcome(observation.Features, outcome.Value,
                     outcome.Value == DecisionLearningOutcome.ExecutionFailure ? 0.45f : 0.35f);
+                RecordCombatSupervisorBowAimOutcome(observation.TargetEntityId,
+                    observation.LaunchedAtMs, observation.SupervisorGeneration, outcome.Value);
                 if (completed == null) completed = new List<long>();
                 completed.Add(entry.Key);
             }
@@ -1231,6 +1553,16 @@ namespace CompanionsMod
                 + (destinationTerrain.Liquid ? 0.55d : 0d)
                 + (!destinationTerrain.Supported ? 0.35d : 0d));
             features[31] = destinationTerrain.Supported ? 0.85f : 0.15f;
+            GetDecisionEdgeAwareness((int)Math.Floor(destination.X),
+                (int)Math.Floor(destination.Y), (int)Math.Floor(destination.Z),
+                out float destinationCoverage, out float destinationHazards,
+                out float destinationLiquids);
+            features[37] = destinationCoverage;
+            features[38] = destinationHazards;
+            features[39] = destinationLiquids;
+            // Todas las señales del vector describen el destino evaluado, no mezclan
+            // la seguridad del lugar de llegada con la percepción del punto de partida.
+            ApplyWorldAwarenessLearningFeatures(features, destination);
             return features;
         }
 
@@ -1284,7 +1616,7 @@ namespace CompanionsMod
                 0d, 0d, 0d, awarenessCoverage, hazardDensity,
                 liquidDensity, GetOwnHealthFraction(), 0.5d,
                 GetOwnHorizontalSpeedFeature(), 0d,
-                sample.Supported ? 0.85d : 0.15d);
+                sample.Supported ? 0.85d : 0.15d, targetPos);
             return harvestDecisionScratchFeatures;
         }
 

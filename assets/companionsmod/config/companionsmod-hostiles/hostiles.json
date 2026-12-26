@@ -36,6 +36,25 @@
       ]
     },
     {
+      "_mod": "Outlaw Mod: Reborn 1.0.2 (sus entidades viven en el dominio game): bandidos, desertores, saqueadores y sabuesos salvajes atacan al jugador. Cazadores furtivos, milicianos y sabuesos de caza son neutrales hasta que golpean (ver retaliatoryWhenAttacked).",
+      "match": [
+        "game:bandit-*",
+        "game:deserter-*",
+        "game:looter",
+        "game:hound-feral"
+      ]
+    },
+    {
+      "_mod": "Rust & Rot continued 0.9.5 (dominio rustandrot): todas sus criaturas atacan al jugador. Las miasmas solo dan la alarma y los proyectiles lanzados no son criaturas.",
+      "match": [
+        "rustandrot:*"
+      ],
+      "exclude": [
+        "rustandrot:*miasma*",
+        "rustandrot:thrown*"
+      ]
+    },
+    {
       "_mod": "Eldritch Monsters 2.8.0 (dominio eldritchmonsters): hollow, stalker, widow alpha, unstable y wraith.",
       "match": [
         "eldritchmonsters:monster*",
@@ -61,6 +80,9 @@
     }
   },
   "retaliatoryWhenAttacked": [
-    "dstnpc:poacher-*"
+    "dstnpc:poacher-*",
+    "game:poacher-*",
+    "game:yeoman-*",
+    "game:hound-hunting"
   ]
 }

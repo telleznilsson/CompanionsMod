@@ -48,7 +48,10 @@ namespace CompanionsMod
         LegacyReserved24,
         LegacyReserved25,
         LegacyReserved26,
-        LegacyReserved27
+        LegacyReserved27,
+        // v4/v5 de memoria espacial: tipos nuevos al final para no desplazar IDs históricos.
+        SaltWater = 28,
+        GrassCover = 29
     }
 
     [Flags]
@@ -61,7 +64,9 @@ namespace CompanionsMod
         Interactive = 8,
         Climbable = 16,
         WorkTarget = 32,
-        SurfaceConnector = 64
+        SurfaceConnector = 64,
+        // v4 de memoria espacial: se reserva el bit alto para identificar bloques construidos.
+        Constructed = 128
     }
 
     internal enum WorldAwarenessAccess : byte
@@ -137,7 +142,9 @@ namespace CompanionsMod
         const int PendingChunkSectionLoadsPerTick = 1;
         const double DefaultBudgetMs = 1.25;
         const int PersistenceMagic = 0x4357414D; // "CWAM"
-        const int PersistenceVersion = 3;
+        const int PersistenceVersion = 5;
+        const int PreviousPersistenceVersion = 4;
+        const int LegacyPersistenceVersion = 3;
         const string LegacyPersistenceKey = "companionsmod:worldAwareness:v1";
         const string PersistenceManifestKey = "companionsmod:worldAwareness:v2:manifest";
         const string PersistencePartPrefix = "companionsmod:worldAwareness:v2:part:";
@@ -518,8 +525,11 @@ namespace CompanionsMod
             bool liquid = block.IsLiquid();
             if (liquid)
             {
-                if (path.Contains("lava")) return WorldAwarenessKind.Lava;
-                if (path.Contains("water")) return WorldAwarenessKind.Water;
+                string liquidCode = (block.LiquidCode ?? string.Empty).ToLowerInvariant();
+                if (path.Contains("lava") || liquidCode.Contains("lava")) return WorldAwarenessKind.Lava;
+                if (path.Contains("saltwater") || path.Contains("seawater")
+                    || liquidCode.Contains("salt")) return WorldAwarenessKind.SaltWater;
+                if (path.Contains("water") || liquidCode == "water") return WorldAwarenessKind.Water;
                 return WorldAwarenessKind.OtherLiquid;
             }
 
@@ -535,6 +545,8 @@ namespace CompanionsMod
             if (path.Contains("corpse")) return WorldAwarenessKind.CorpseBlock;
 
             if (IsCuttableGrass(block)) return WorldAwarenessKind.Grass;
+            if (path.Contains("grass") || path.Contains("turf") || path.Contains("sod")
+                || path.Contains("meadow")) return WorldAwarenessKind.GrassCover;
             // Los bloques de ramas/hojas de los árboles frutales tienen BE propio y
             // algunos no contienen "leaves", "log" ni "trunk" en su código.
             if (block is BlockFruitTreePart) return WorldAwarenessKind.FruitTreePart;
@@ -551,7 +563,8 @@ namespace CompanionsMod
         {
             WorldAwarenessFlags flags = WorldAwarenessFlags.None;
             if (block != null && HasSolidTop(block)) flags |= WorldAwarenessFlags.SolidTop;
-            if (kind == WorldAwarenessKind.Water || kind == WorldAwarenessKind.Lava || kind == WorldAwarenessKind.OtherLiquid)
+            if (kind == WorldAwarenessKind.Water || kind == WorldAwarenessKind.SaltWater
+                || kind == WorldAwarenessKind.Lava || kind == WorldAwarenessKind.OtherLiquid)
                 flags |= WorldAwarenessFlags.Liquid;
             if (kind == WorldAwarenessKind.Lava) flags |= WorldAwarenessFlags.Hazard;
             if (kind == WorldAwarenessKind.Door || kind == WorldAwarenessKind.FenceGate || kind == WorldAwarenessKind.Trapdoor)
@@ -563,7 +576,43 @@ namespace CompanionsMod
                 || kind == WorldAwarenessKind.TreeTrunk || kind == WorldAwarenessKind.Bush
                 || kind == WorldAwarenessKind.FruitTreePart)
                 flags |= WorldAwarenessFlags.WorkTarget;
+            if (IsLikelyConstructedBlock(block, kind))
+                flags |= WorldAwarenessFlags.Constructed;
             return flags;
+        }
+
+        static bool IsLikelyConstructedBlock(Block block, WorldAwarenessKind kind)
+        {
+            if (block == null) return false;
+            if (kind == WorldAwarenessKind.Fence || kind == WorldAwarenessKind.FenceGate
+                || kind == WorldAwarenessKind.Door || kind == WorldAwarenessKind.Trapdoor
+                || kind == WorldAwarenessKind.Ladder || kind == WorldAwarenessKind.Stairs
+                || kind == WorldAwarenessKind.Ramp || kind == WorldAwarenessKind.Wall)
+                return true;
+
+            string path = (block.Code?.Path ?? string.Empty).ToLowerInvariant();
+            // Pistas conservadoras de bloques manufacturados. La roca natural y la tierra
+            // normal no se consideran construcción solo por ser sólidas.
+            return path.Contains("brick") || path.Contains("plank") || path.Contains("board")
+                || path.Contains("roof") || path.Contains("beam") || path.Contains("pillar")
+                || path.Contains("glass") || path.Contains("tile") || path.Contains("slab")
+                || path.Contains("cobble") || path.Contains("paving") || path.Contains("crate")
+                || path.Contains("chest") || path.Contains("barrel") || path.Contains("masonry")
+                || path.Contains("stonepath") || path.Contains("wooden-fence")
+                || path.Contains("plaster") || path.Contains("stonebrick")
+                || path.Contains("workbench") || path.Contains("anvil") || path.Contains("oven")
+                || path.Contains("kiln") || path.Contains("shelf") || path.Contains("table")
+                || path.Contains("chair") || path.Contains("bridge") || path.Contains("scaffold")
+                || path.Contains("pathway") || path.Contains("metalblock")
+                || path.Contains("metalplate") || path.Contains("metal-bar")
+                || path.Contains("wooden") || path.Contains("floor") || path.Contains("ceiling")
+                || path.Contains("foundation") || path.Contains("window")
+                || path.Contains("furniture") || path.Contains("counter")
+                || path.Contains("furnace") || path.Contains("bloomery")
+                || path.Contains("smelter") || path.Contains("quern")
+                || path.Contains("lantern") || path.Contains("torchholder")
+                || path == "road" || path.StartsWith("road-", StringComparison.Ordinal)
+                || path.StartsWith("road_", StringComparison.Ordinal);
         }
 
         static bool HasSolidTop(Block block)
@@ -750,8 +799,8 @@ namespace CompanionsMod
 
             try
             {
-                if (!TryParsePersistenceManifest(manifest, out string generation,
-                    out int partCount, out int payloadLength, out string expectedHash))
+                if (!TryParsePersistenceManifest(manifest, out int manifestVersion,
+                    out string generation, out int partCount, out int payloadLength, out string expectedHash))
                     throw new InvalidDataException("Manifiesto de memoria espacial inválido");
 
                 byte[] payload = new byte[payloadLength];
@@ -775,8 +824,15 @@ namespace CompanionsMod
                 using (var decompressor = new DeflateStream(input, CompressionMode.Decompress))
                 using (var reader = new BinaryReader(decompressor, Encoding.UTF8, false))
                 {
-                    if (reader.ReadInt32() != PersistenceMagic || reader.ReadInt32() != PersistenceVersion)
+                    if (reader.ReadInt32() != PersistenceMagic)
+                        throw new InvalidDataException("Cabecera de memoria espacial no compatible");
+                    int snapshotVersion = reader.ReadInt32();
+                    if ((snapshotVersion != PersistenceVersion && snapshotVersion != PreviousPersistenceVersion
+                        && snapshotVersion != LegacyPersistenceVersion)
+                        || snapshotVersion != manifestVersion)
                         throw new InvalidDataException("Versión de memoria espacial no compatible");
+                    bool extendedSemantics = snapshotVersion >= PreviousPersistenceVersion;
+                    bool newestSemantics = snapshotVersion >= PersistenceVersion;
 
                     int savedCenterX = reader.ReadInt32();
                     int savedCenterY = reader.ReadInt32();
@@ -820,8 +876,11 @@ namespace CompanionsMod
                             int runLength = reader.ReadByte();
                             byte kind = reader.ReadByte();
                             byte flags = reader.ReadByte();
+                            byte maxKind = newestSemantics ? (byte)WorldAwarenessKind.GrassCover
+                                : extendedSemantics ? (byte)WorldAwarenessKind.SaltWater
+                                : (byte)WorldAwarenessKind.LegacyReserved27;
                             if (runLength <= 0 || filled + runLength > length
-                                || kind > (byte)WorldAwarenessKind.LegacyReserved27 || (flags & 0x80) != 0)
+                                || kind > maxKind || (!extendedSemantics && (flags & 0x80) != 0))
                                 throw new InvalidDataException("Secuencia RLE de terreno inválida");
                             // Los valores Crop/Farmland quedan reservados para no
                             // renumerar snapshots antiguos; ya no se restauran como datos
@@ -871,8 +930,11 @@ namespace CompanionsMod
                         long dx = (long)x - centerX;
                         long dz = (long)z - centerZ;
                         long savedRadiusSquared = (long)(radius + 6) * (radius + 6);
+                        byte maxObjectKind = newestSemantics ? (byte)WorldAwarenessKind.GrassCover
+                            : extendedSemantics ? (byte)WorldAwarenessKind.SaltWater
+                            : (byte)WorldAwarenessKind.LegacyReserved27;
                         if (dx * dx + dz * dz > savedRadiusSquared
-                            || kind == WorldAwarenessKind.Unknown || (byte)kind > (byte)WorldAwarenessKind.LegacyReserved27)
+                            || kind == WorldAwarenessKind.Unknown || (byte)kind > maxObjectKind)
                             throw new InvalidDataException("Objeto persistido fuera de la memoria válida");
                         ColumnMemory objectColumn = columns.TryGetValue((x, z), out ColumnMemory existingColumn)
                             ? existingColumn : null;
@@ -990,16 +1052,21 @@ namespace CompanionsMod
             return loadedSections;
         }
 
-        static bool TryParsePersistenceManifest(string manifest, out string generation,
-            out int partCount, out int payloadLength, out string checksum)
+        static bool TryParsePersistenceManifest(string manifest, out int manifestVersion,
+            out string generation, out int partCount, out int payloadLength, out string checksum)
         {
+            manifestVersion = 0;
             generation = null;
             partCount = 0;
             payloadLength = 0;
             checksum = null;
             string[] fields = manifest.Split('|');
-            if (fields.Length != 5 || fields[0] != PersistenceVersion.ToString(CultureInfo.InvariantCulture))
+            if (fields.Length != 5
+                || !int.TryParse(fields[0], NumberStyles.None, CultureInfo.InvariantCulture, out int parsedVersion)
+                || (parsedVersion != PersistenceVersion && parsedVersion != PreviousPersistenceVersion
+                    && parsedVersion != LegacyPersistenceVersion))
                 return false;
+            manifestVersion = parsedVersion;
             if (fields[1].Length != 32) return false;
             for (int i = 0; i < fields[1].Length; i++)
                 if (!Uri.IsHexDigit(fields[1][i])) return false;
@@ -1080,7 +1147,7 @@ namespace CompanionsMod
                 attributes.RemoveAttribute(LegacyPersistenceKey);
 
                 // Ya existe un snapshot nuevo completo; ahora se puede retirar la generación anterior.
-                if (TryParsePersistenceManifest(previousManifest, out string oldGeneration,
+                if (TryParsePersistenceManifest(previousManifest, out _, out string oldGeneration,
                     out int oldPartCount, out _, out _))
                 {
                     for (int i = 0; i < oldPartCount; i++)

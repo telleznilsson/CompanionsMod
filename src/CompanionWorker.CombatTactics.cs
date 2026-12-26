@@ -6,21 +6,19 @@ namespace CompanionsMod
 {
     public partial class CompanionWorker
     {
-        // Margen exclusivo de retención del objetivo ya adquirido. No amplía la
-        // detección de objetivos nuevos; en Guardia respeta el puesto y en Escolta
-        // solo prolonga brevemente el foco ya adquirido dentro de sus radios originales.
+        // Margen normal del objetivo ya adquirido. No amplía la detección de objetivos nuevos.
         const double CombatTargetLockGrace = 1.5d;
 
         /// <summary>
-        /// Reintroduce únicamente el objetivo que ya estaba combatiendo Guardia o Escolta,
-        /// si sigue válido y permanece dentro del límite de su perfil. Evita cambiar de foco
-        /// por una breve omisión del escaneo durante una maniobra/reubicación.
+        /// Reintroduce únicamente el objetivo ya adquirido si sigue válido y dentro del
+        /// margen normal del perfil; no concede radios especiales por estrategia de combate.
         /// </summary>
         Entity[] IncludeTacticalLockedCombatTarget(Entity[] nearby, Vec3d center,
             float horRange, float vertRange, float maxDistance3D, BlockPos guardCenter,
             double retentionGrace)
         {
-            if (retentionGrace <= 0d || (!IsGuardWorkProfile() && !IsEscortCombatProfile()) || !fighting
+            if (retentionGrace <= 0d
+                || (!IsGuardWorkProfile() && !IsEscortCombatProfile()) || !fighting
                 || combatDiagnosticTargetEntityId == 0L || center == null
                 || entity == null || entity.World == null || sapi?.World == null)
                 return nearby;
@@ -66,49 +64,6 @@ namespace CompanionsMod
                 + " durante una reubicación corta; permanece dentro del radio de retención"
                 + " y de la zona de patrulla. Los objetivos secundarios no sustituyen el foco.");
             return expanded;
-        }
-
-        // Combat Transition Fix1: ventana breve para enlazar un enemigo con el
-        // siguiente sin entregar Combat a la patrulla por un único escaneo vacío.
-        // La duración cubre la pausa observada (~2 s), pero termina si no aparece
-        // otra amenaza. No cambia adquisición, rango, rutas ni selección de objetivo.
-        const long GuardCombatTargetTransitionGraceMs = 2500L;
-
-        bool HoldGuardCombatTargetTransition()
-        {
-            if (!IsGuardWorkProfile() || !fighting || combatDiagnosticTargetEntityId == 0L)
-            {
-                ResetGuardCombatNoTargetGrace();
-                return false;
-            }
-
-            long now = sapi?.World?.ElapsedMilliseconds ?? 0L;
-            bool firstTransitionTick = !guardCombatNoTargetGraceActive;
-            if (firstTransitionTick)
-            {
-                guardCombatNoTargetGraceActive = true;
-                guardCombatNoTargetSinceMs = now;
-            }
-
-            long elapsed = now - guardCombatNoTargetSinceMs;
-            if (elapsed < 0L || elapsed >= GuardCombatTargetTransitionGraceMs)
-            {
-                ResetGuardCombatNoTargetGrace();
-                return false;
-            }
-
-            combatSleepHoldTimer = Math.Max(combatSleepHoldTimer, CombatSleepGraceSeconds);
-            CancelBowDraw();
-            if (firstTransitionTick) StopNav();
-            LogCd("combat-target-transition-grace", 1f,
-                "mantengo la prioridad de combate durante una breve transición; vuelvo a buscar al siguiente enemigo");
-            return true;
-        }
-
-        void ResetGuardCombatNoTargetGrace()
-        {
-            guardCombatNoTargetGraceActive = false;
-            guardCombatNoTargetSinceMs = 0L;
         }
     }
 }

@@ -31,6 +31,6 @@
     <Copy SourceFiles="modinfo.json" DestinationFolder="release" />
     <Copy SourceFiles="modicon.png" DestinationFolder="release" />
     <Copy SourceFiles="$(OutDir)CompanionsMod.dll" DestinationFolder="release" />
-    <ZipDirectory SourceDirectory="release" DestinationFile="$(MSBuildProjectDirectory)\companionsmod_0.12.63_GuardRouteValidatedCombat_WadeAwareExplorationReturn_DeepWaterWadePriority_Test10.zip" Overwrite="true" />
+    <ZipDirectory SourceDirectory="release" DestinationFile="$(MSBuildProjectDirectory)\companionsmod_0.12.65_CompanionAppearance_VanillaUI_Test6.zip" Overwrite="true" />
   </Target>
 </Project>

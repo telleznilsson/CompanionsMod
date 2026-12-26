@@ -10,7 +10,10 @@ namespace CompanionsMod
         enum CompanionPersonalMemoryType : byte
         {
             KnockoutRecovered = 1,
-            TemporalStormSurvived = 2
+            TemporalStormSurvived = 2,
+            CombatAdaptedToMelee = 3,
+            WaterEscapeCompleted = 4,
+            HarvestCompleted = 5
         }
 
         sealed class CompanionPersonalMemoryEntry
@@ -78,6 +81,13 @@ namespace CompanionsMod
             EnsurePersonalMemoriesLoaded();
 
             double day = sapi.World.Calendar.TotalDays;
+            long dayBucket = (long)Math.Floor(day);
+            // Un mismo acontecimiento puede notificarse desde varios callbacks del
+            // mismo ciclo. Conservar una sola experiencia por tipo y día evita spam.
+            foreach (CompanionPersonalMemoryEntry existing in personalMemories)
+                if (existing.Type == type && (long)Math.Floor(existing.EventDay) == dayBucket)
+                    return true;
+
             personalMemories.Add(new CompanionPersonalMemoryEntry
             {
                 Type = type,
@@ -95,9 +105,29 @@ namespace CompanionsMod
             }
 
             SavePersonalMemories();
-            Log(type == CompanionPersonalMemoryType.KnockoutRecovered
-                ? "memoria personal registrada: me recuperé después de quedar en agonía"
-                : "memoria personal registrada: sobreviví a una tormenta temporal confirmada");
+            string description;
+            switch (type)
+            {
+                case CompanionPersonalMemoryType.KnockoutRecovered:
+                    description = "me recuperé después de quedar en agonía";
+                    break;
+                case CompanionPersonalMemoryType.TemporalStormSurvived:
+                    description = "sobreviví a una tormenta temporal confirmada";
+                    break;
+                case CompanionPersonalMemoryType.CombatAdaptedToMelee:
+                    description = "cambié a melee después de fallos de arco confirmados y una ruta A* válida";
+                    break;
+                case CompanionPersonalMemoryType.WaterEscapeCompleted:
+                    description = "salí del agua después de confirmar tierra firme";
+                    break;
+                case CompanionPersonalMemoryType.HarvestCompleted:
+                    description = "terminé una recolección y confirmé la descarga del botín";
+                    break;
+                default:
+                    description = "viví una experiencia personal confirmada";
+                    break;
+            }
+            Log("memoria personal registrada: " + description);
             return true;
         }
 
@@ -185,6 +215,11 @@ namespace CompanionsMod
                         break;
                     case CompanionPersonalMemoryType.TemporalStormSurvived:
                         action = DecisionLearningAction.DialogueTemporalStorm;
+                        break;
+                    case CompanionPersonalMemoryType.CombatAdaptedToMelee:
+                    case CompanionPersonalMemoryType.WaterEscapeCompleted:
+                    case CompanionPersonalMemoryType.HarvestCompleted:
+                        action = DecisionLearningAction.DialogueContext;
                         break;
                     default:
                         continue;

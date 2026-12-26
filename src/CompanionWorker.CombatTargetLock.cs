@@ -7,10 +7,6 @@ namespace CompanionsMod
 {
     public partial class CompanionWorker
     {
-        // Si la ruta del objetivo actual falla de verdad, damos una ventana acotada
-        // para revalidarla antes de ceder a otro objetivo. El enfriamiento del escaneo
-        // A* no consume esta ventana.
-        const long CombatTargetPathFailureGraceMs = 6000L;
         const double CombatUrgentAlternativeDistance = 3.5d;
         // Un enemigo que acaba de infligir daño real puede interrumpir un foco lejano
         // hasta 7 bloques 3D; la proximidad sin daño no rompe Target Lock.
@@ -106,7 +102,8 @@ namespace CompanionsMod
         }
 
         Entity TryGetDeferredCombatTarget(Vec3d center, float horRange, float vertRange,
-            float maxDistance3D, BlockPos guardCenter, long nowMs)
+            float maxDistance3D, BlockPos guardCenter, long nowMs,
+            Vec3d localCenter = null, double localRadius = 0d)
         {
             if (deferredCombatTargetEntityId == 0L) return null;
             if (deferredCombatTargetUntilMs <= nowMs)
@@ -130,6 +127,19 @@ namespace CompanionsMod
             if (maxDistance3D > 0f && dx * dx + dy * dy + dz * dz > maxDistance3D * maxDistance3D)
                 return null;
             if (guardCenter != null && !InsideGuardRadius(deferred.Pos.XYZ, guardCenter)) return null;
+
+            // Un foco pospuesto no puede congelar el selector durante sus 45 s si una
+            // búsqueda A* completa ya confirmó que no existe una posición de ataque
+            // desde este mismo contexto. Las búsquedas incompletas o de otro radio no
+            // invalidan el foco: todavía deben poder reintentarse.
+            if (combatPathCache.TryGetValue(deferred.EntityId, out CombatPathCacheEntry cached)
+                && !cached.Safe && cached.AStarSearchComplete
+                && nowMs < cached.RetryAtMs
+                && CombatPathContextMatches(cached, guardCenter, localCenter, localRadius))
+            {
+                ClearDeferredCombatTarget("A* confirmó que el foco pospuesto no tiene acceso en este contexto");
+                return null;
+            }
             return deferred;
         }
 
@@ -137,6 +147,40 @@ namespace CompanionsMod
             long excludedEntityId = 0L, Entity deferredFocus = null)
         {
             if (nearby == null || center == null) return null;
+
+            // Cuando ya existe un foco interrumpido pendiente de retomarse, no permitir
+            // que otros impactos simultáneos alternen el objetivo en cada tick. El foco
+            // actual se conserva hasta resolver o perder el atacante prioritario; los
+            // nuevos impactos de terceros conservan su memoria, pero consumimos su probe
+            // único para evitar una cola de cambios de objetivo al liberar el foco.
+            bool deferredFocusAwaitingIncompletePathRetry = deferredFocus != null
+                && combatPathCache.TryGetValue(deferredFocus.EntityId,
+                    out CombatPathCacheEntry deferredPathFailure)
+                && !deferredPathFailure.Safe && !deferredPathFailure.AStarSearchComplete
+                && deferredPathFailure.RetryAtMs > (sapi?.World?.ElapsedMilliseconds ?? 0L);
+            if (deferredFocus != null && deferredFocus.Alive
+                && deferredFocus.EntityId != excludedEntityId
+                && !deferredFocusAwaitingIncompletePathRetry)
+            {
+                foreach (Entity candidate in nearby)
+                {
+                    if (candidate == null || candidate.EntityId == excludedEntityId
+                        || candidate.EntityId == deferredFocus.EntityId) continue;
+                    if (comp?.HasPendingRecentCombatAttackerPathProbe(candidate) == true)
+                        comp.ConsumeRecentCombatAttackerPathProbe(candidate);
+                }
+                LogCd("combat-attacker-switch-deferred", 4f,
+                    "mantengo estable el foco mientras hay un objetivo anterior pendiente de retomarse; "
+                    + "focoPospuesto=" + deferredFocus.EntityId
+                    + "; no alterno entre atacantes simultáneos");
+                return null;
+            }
+            if (deferredFocusAwaitingIncompletePathRetry)
+            {
+                LogCd("combat-attacker-switch-path-retry", 6f,
+                    "el foco pospuesto tiene una búsqueda A* incompleta; permito responder a un nuevo impacto real mientras se revalida su acceso");
+            }
+
             var attackers = new List<(Entity target, double distance, double baseScore)>();
             Entity lockedFocus = excludedEntityId != 0L
                 ? sapi?.World?.GetEntityById(excludedEntityId) : null;
@@ -147,7 +191,11 @@ namespace CompanionsMod
 
             foreach (Entity candidate in nearby)
             {
+                // La memoria de 20 s sigue sirviendo a la defensa/supervivencia, pero
+                // no debe provocar cambios de foco repetidos. Para interrumpir un combate
+                // exigimos el probe nuevo que se genera por un impacto real reciente.
                 if (candidate?.EntityId == excludedEntityId
+                    || comp?.HasPendingRecentCombatAttackerPathProbe(candidate) != true
                     || !IsRecentCombatAttackerWithinInterruptRange(candidate, center, guardCenter)) continue;
                 double distance = Math.Sqrt(center.SquareDistanceTo(
                     candidate.Pos.X, candidate.Pos.Y, candidate.Pos.Z));
@@ -182,7 +230,7 @@ namespace CompanionsMod
                 // La red solo ordena enemigos que ya han causado daño real y están dentro
                 // del radio defensivo; nunca inventa hostilidad ni amplía el alcance.
                 double score = item.baseScore
-                    + GetCombatTargetPriorityPenalty(item.target, competitor) * 1.25d;
+                    + GetCombatTargetPriorityPenalty(item.target, competitor);
                 if (score < bestScore)
                 {
                     bestScore = score;
@@ -229,25 +277,6 @@ namespace CompanionsMod
         {
             return fighting && candidate != null
                 && combatDiagnosticTargetEntityId == candidate.EntityId;
-        }
-
-        bool HoldCurrentCombatTargetAfterPathFailure(Entity candidate, long nowMs)
-        {
-            if (!IsCurrentCombatTarget(candidate)) return false;
-            if (combatTargetPathFailureEntityId != candidate.EntityId)
-            {
-                combatTargetPathFailureEntityId = candidate.EntityId;
-                combatTargetPathFailureSinceMs = nowMs;
-            }
-            long elapsed = nowMs - combatTargetPathFailureSinceMs;
-            return elapsed >= 0L && elapsed < CombatTargetPathFailureGraceMs;
-        }
-
-        void ClearCombatTargetPathFailure(Entity candidate = null)
-        {
-            if (candidate != null && combatTargetPathFailureEntityId != candidate.EntityId) return;
-            combatTargetPathFailureEntityId = 0L;
-            combatTargetPathFailureSinceMs = 0L;
         }
 
         bool HasUrgentCombatAlternative(Entity[] nearby, Vec3d center, long lockedTargetId,

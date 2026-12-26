@@ -6,7 +6,7 @@ using Vintagestory.GameContent;
 namespace CompanionsMod
 {
     /// <summary>
-    /// Inventario del acompañante: 24 ranuras de equipo, 6 de almacenamiento base y hasta 128
+    /// Inventario del acompañante: 25 ranuras de equipo, 6 de almacenamiento base y hasta 128
     /// ranuras adicionales aportadas por las cuatro mochilas equipadas. La capacidad adicional
     /// real depende de las mochilas; el inventario reserva espacio suficiente para no truncarla.
     /// Las mochilas vanilla conservan su límite histórico de 8 ranuras por unidad.
@@ -14,29 +14,34 @@ namespace CompanionsMod
     /// </summary>
     public static class CompanionGear
     {
-        public const int GearVersion = 6;
-        public const int HotbarStart = 0, HotbarCount = 4;
-        public const int Armor1 = 4, Armor2 = 5, Armor3 = 6;
-        public const int BackpackStart = 7, BackpackCount = 4, BackpackSlotsPerItem = 8;
+        public const int GearVersion = 7;
+        // v7 añade una quinta ranura de herramientas/armas y coloca la armadura
+        // inmediatamente después. Las ranuras posteriores se desplazan +1.
+        public const int HotbarStart = 0, HotbarCount = 5;
+        public const int Armor1 = 5, Armor2 = 6, Armor3 = 7;
+        public const int BackpackStart = 8, BackpackCount = 4, BackpackSlotsPerItem = 8;
         // Compatibilidad de código: Bag identifica la primera ranura de mochila.
         public const int Bag = BackpackStart;
-        public const int FoodStart = 11, FoodCount = 4;
-        public const int HealStart = 15, HealCount = 3;
-        public const int BowSlot = 18;
-        public const int ArrowStart = 19, ArrowCount = 4;
-        public const int OffhandSlot = 23;
+        public const int FoodStart = 12, FoodCount = 4;
+        public const int HealStart = 16, HealCount = 3;
+        public const int BowSlot = 19;
+        public const int ArrowStart = 20, ArrowCount = 4;
+        public const int OffhandSlot = 24;
         // Alias conservado para compatibilidad con código interno de versiones anteriores.
         public const int OffhandLightSlot = OffhandSlot;
         // Límite global alto para mochilas externas. Cuatro mochilas de 17 ranuras (68 total)
         // y combinaciones superiores quedan soportadas sin reconstruir el inventario en caliente.
-        public const int StorageStart = 24, StorageBase = 6, StorageExtraMax = 128;
+        public const int StorageStart = 25, StorageBase = 6, StorageExtraMax = 128;
         public const int StorageCount = StorageBase + StorageExtraMax;
         public const int SlotCount = StorageStart + StorageCount;
 
         public static InventoryGeneric Create(ICoreAPI api, long entityId)
         {
-            return new InventoryGeneric(SlotCount, "companiongear", entityId.ToString(), api,
-                (slotId, inv) => new GearSlot(inv, slotId));
+            // El inventario del NPC es temporal para el jugador: al cerrar la GUI debe
+            // salir también de Inventories/InventoriesOrdered, no solo de OpenedInventories.
+            // Así no queda disponible como reserva automática de herramientas ni como
+            // destino de transferencias cuando la ventana ya está cerrada.
+            return new CompanionGearInventory(api, entityId);
         }
 
         /// <summary>Ranuras extra aportadas por las cuatro mochilas equipadas, hasta 128 en total.</summary>
@@ -83,6 +88,18 @@ namespace CompanionsMod
             }
             if (highestOccupied >= capacity) capacity = highestOccupied + 1;
             return Math.Min(StorageCount, capacity);
+        }
+
+        /// <summary>Ground Storage tiene reglas propias de capacidad/colocación y no admite la
+        /// transferencia de inventario genérica que usa el depósito de los compañeros.</summary>
+        public static bool IsGroundStorage(IBlockEntityContainer container)
+        {
+            if (container == null) return false;
+            if (string.Equals(container.GetType().Name, "BlockEntityGroundStorage", StringComparison.Ordinal))
+                return true;
+            InventoryBase inventory = container.Inventory as InventoryBase;
+            return inventory != null
+                && string.Equals(inventory.ClassName, "groundstorage", StringComparison.OrdinalIgnoreCase);
         }
 
         public static bool IsBagItem(CollectibleObject c)
@@ -177,6 +194,19 @@ namespace CompanionsMod
         }
     }
 
+    /// <summary>Inventario temporal de UI: vuelve a registrarse al abrirlo y se retira
+    /// del administrador del jugador al cerrar la ventana.</summary>
+    internal sealed class CompanionGearInventory : InventoryGeneric
+    {
+        public CompanionGearInventory(ICoreAPI api, long entityId)
+            : base(CompanionGear.SlotCount, "companiongear", entityId.ToString(), api,
+                (slotId, inv) => new GearSlot(inv, slotId))
+        {
+        }
+
+        public override bool RemoveOnClose => true;
+    }
+
     public class GearSlot : ItemSlot
     {
         readonly int slotId;
@@ -184,15 +214,40 @@ namespace CompanionsMod
         public GearSlot(InventoryBase inventory, int slotId) : base(inventory)
         {
             this.slotId = slotId;
+            if (IsBackpackSlot) MaxSlotStackSize = 1;
+        }
+
+        bool IsBackpackSlot =>
+            slotId >= CompanionGear.BackpackStart && slotId < CompanionGear.BackpackStart + CompanionGear.BackpackCount;
+
+        bool CanAcceptBackpack(ItemSlot sourceSlot)
+        {
+            ItemStack sourceStack = sourceSlot?.Itemstack;
+            CollectibleObject bag = sourceStack?.Collectible;
+            if (bag == null || !CompanionGear.IsBagItem(bag)) return false;
+
+            // Conserva las protecciones generales de ItemSlot.CanHold/CanTakeFrom, pero omite
+            // únicamente storageFlags: PutLocked y CanStoreTags siguen aplicándose a la ranura.
+            if (Inventory?.PutLocked == true) return false;
+            if (!CanStoreTags.IsEmpty && !bag.GetTags(sourceStack).Overlaps(CanStoreTags)) return false;
+            return Inventory == null || Inventory.CanContain(this, sourceSlot);
         }
 
         public override bool CanHold(ItemSlot sourceSlot)
         {
+            // La ranura de mochila decide por reconocimiento de mochila, no por storageFlags.
+            // Algunas mochilas externas declaran flags distintos de General y la base las rechazaba.
+            if (IsBackpackSlot) return CanAcceptBackpack(sourceSlot);
             return base.CanHold(sourceSlot) && Accepts(sourceSlot?.Itemstack);
         }
 
         public override bool CanTakeFrom(ItemSlot sourceSlot, EnumMergePriority priority = EnumMergePriority.AutoMerge)
         {
+            if (IsBackpackSlot)
+            {
+                // Una mochila no se apila: solo una unidad en una ranura vacía.
+                return Itemstack == null && CanAcceptBackpack(sourceSlot);
+            }
             return base.CanTakeFrom(sourceSlot, priority) && Accepts(sourceSlot?.Itemstack);
         }
 

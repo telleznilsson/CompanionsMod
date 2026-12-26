@@ -189,63 +189,13 @@ namespace CompanionsMod
             try
             {
                 blockedCells.Clear();
-                return FindPath(entity.Pos.XYZ, destination, 0.9, 7000, null,
-                    allowWaterTraversal: GuardExplorationNeedsWaterTraversal()) != null;
+                return FindPath(entity.Pos.XYZ, destination, 0.9, 7000) != null;
             }
             finally
             {
                 blockedCells.Clear();
                 foreach (var cell in savedBlocked) blockedCells.Add(cell);
             }
-        }
-
-        bool GuardExplorationNeedsWaterTraversal()
-        {
-            // El regreso desde una habitación puede comenzar en agua somera. Test6 ya
-            // permite que StartNode acepte el contacto Wade cuando el A* mixto está
-            // habilitado; estos tramos de exploración deben pasar ese mismo indicador
-            // al ejecutor, no iniciar por error una búsqueda terrestre incompatible.
-            return entity != null && (IsEntityInSwimmableWater(entity)
-                || IsCachedShallowWadingContact());
-        }
-
-        Vec3d RefreshGuardExplorationAnchor(Vec3d savedAnchor)
-        {
-            if (savedAnchor == null) return null;
-            PrepNav();
-            int anchorX = (int)Math.Floor(savedAnchor.X);
-            int anchorY = (int)Math.Floor(savedAnchor.Y);
-            int anchorZ = (int)Math.Floor(savedAnchor.Z);
-            BlockPos guardCenter = PatrolCenter();
-            Vec3d best = null;
-            double bestScore = double.MaxValue;
-
-            // Las posiciones persistidas pueden quedar ligeramente obsoletas si cambió
-            // el soporte (losa, escalón o bloque retirado). Solo se corrige cerca del
-            // ancla y manteniendo prácticamente su misma cota; no se aplana una conexión
-            // ni se sustituye una habitación elevada por el suelo exterior.
-            for (int dx = -2; dx <= 2; dx++)
-            for (int dz = -2; dz <= 2; dz++)
-            for (int dy = -2; dy <= 2; dy++)
-            {
-                int x = anchorX + dx;
-                int y = anchorY + dy;
-                int z = anchorZ + dz;
-                if (!TryStand(x, y, z, out double surface, out BlockPos door, out bool ladder)
-                    || door != null || ladder || Math.Abs(surface - savedAnchor.Y) > 2.25d) continue;
-
-                Vec3d stand = new Vec3d(x + 0.5d, surface, z + 0.5d);
-                if (guardCenter != null && !InsideGuardRadius(stand, guardCenter)) continue;
-                double horizontalSq = (stand.X - savedAnchor.X) * (stand.X - savedAnchor.X)
-                    + (stand.Z - savedAnchor.Z) * (stand.Z - savedAnchor.Z);
-                double vertical = Math.Abs(stand.Y - savedAnchor.Y);
-                double score = horizontalSq * 1.5d + vertical * 2.5d;
-                if (score >= bestScore) continue;
-                best = stand;
-                bestScore = score;
-            }
-
-            return best;
         }
 
         bool StartGuardExplorationReturn()
@@ -265,18 +215,6 @@ namespace CompanionsMod
             if (guardExploreReturnRetry > 0f) return true;
 
             Vec3d returnTarget = guardExploreReturnStack[guardExploreReturnStack.Count - 1];
-            if (guardWaypoint == null || guardWaypoint.DistanceTo(returnTarget) > 0.25d)
-            {
-                Vec3d refreshedAnchor = RefreshGuardExplorationAnchor(returnTarget);
-                if (refreshedAnchor != null && refreshedAnchor.DistanceTo(returnTarget) > 0.25d)
-                {
-                    guardExploreReturnStack[guardExploreReturnStack.Count - 1] = refreshedAnchor.Clone();
-                    returnTarget = refreshedAnchor;
-                    SaveGuardExplorationMemory();
-                    LogCd("guard-explore-anchor-refresh", 20f,
-                        "actualicé el punto de regreso porque cambió el apoyo del ancla guardada; conservo su nivel y la ruta seguirá validándose con A*");
-                }
-            }
             guardExploreActive = true;
             guardExploreReturning = true;
             guardExploreNoNavElapsed = 0f;
@@ -284,8 +222,7 @@ namespace CompanionsMod
             guardWaypointInterest = null;
             guardWaypoint = returnTarget.Clone();
             guardWaypointPause = 0f;
-            GoTo(guardWaypoint, WalkSpeed, 0.9f, 0.8,
-                allowWaterTraversal: GuardExplorationNeedsWaterTraversal());
+            GoTo(guardWaypoint, WalkSpeed, 0.9f, 0.8);
             LogCd("guard-explore-return", 18f,
                 "ya inspeccioné las conexiones cercanas; regreso por la ruta que memoricé hacia la habitación anterior");
             return true;
@@ -515,8 +452,7 @@ namespace CompanionsMod
 
             // Reanudar un tramo que fue interrumpido por una prioridad legítima
             // o que terminó sin alcanzar todavía el radio de llegada del waypoint.
-            GoTo(guardWaypoint, WalkSpeed, 0.9f, 0.8,
-                allowWaterTraversal: guardExploreReturning && GuardExplorationNeedsWaterTraversal());
+            GoTo(guardWaypoint, WalkSpeed, 0.9f, 0.8);
             if (navigating)
             {
                 guardExploreNoNavElapsed = 0f;

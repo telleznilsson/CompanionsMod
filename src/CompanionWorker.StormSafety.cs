@@ -17,17 +17,15 @@ namespace CompanionsMod
         bool temporalStormCombatActive;
         bool temporalStormWarningNoticeSent;
         bool temporalStormStartNoticeSent;
-        bool temporalStormSafetyFleeRequested;
-        Entity temporalStormFleeThreat;
         float temporalStormNoticeRetry;
         float temporalStormHomeStandRetry;
         Vec3d temporalStormHomeStand;
 
         /// <summary>
         /// Suspende el trabajo durante la aproximación/actividad de una tormenta temporal,
-        /// vuelve junto al dueño y permanece en su entorno. No declara invulnerable al NPC:
-        /// permite combate y huida, y usa el hogar asignado como alternativa si el dueño
-        /// no está conectado o está en otra dimensión.
+        /// vuelve junto al dueño y permanece en su entorno. El motor de combate actúa como
+        /// subacción de esta protección; se inhiben la huida y la retirada médica.
+        /// Usa el hogar asignado como alternativa si el dueño no está conectado o está en otra dimensión.
         /// </summary>
         bool TickTemporalStormSafety(float dt)
         {
@@ -72,8 +70,6 @@ namespace CompanionsMod
                     bool stormReallyStarted = temporalStormWasActive;
                     temporalStormSafetyActive = false;
                     temporalStormWasActive = false;
-                    temporalStormSafetyFleeRequested = false;
-                    temporalStormFleeThreat = null;
                     if (fleeing)
                     {
                         // La tormenta terminó antes de confirmar la resolución de la amenaza:
@@ -94,7 +90,6 @@ namespace CompanionsMod
                             CancelBowDraw();
                             bowFiringStand = null;
                             bowFiringTargetEntityId = 0;
-                            bowMeleeFallbackTargetEntityId = 0;
                             SetHeld(null);
                             StopNav();
                             TraceCombatTargetLost("terminó la tormenta; se libera el combate exclusivo de protección temporal");
@@ -107,6 +102,10 @@ namespace CompanionsMod
                     temporalStormNoticeRetry = 0f;
                     temporalStormHomeStand = null;
                     temporalStormHomeStandRetry = 0f;
+                    combatNavigationLocalContextKnown = false;
+                    combatNavigationLocalCenter = null;
+                    combatNavigationLocalRadius = 0d;
+                    combatSleepHoldTimer = 0f;
                     CancelBowDraw();
                     StopNav();
 
@@ -132,7 +131,6 @@ namespace CompanionsMod
             temporalStormSafetyActive = true;
             if (justEntered)
             {
-                temporalStormSafetyFleeRequested = false;
                 temporalStormHomeStand = null;
                 temporalStormHomeStandRetry = 0f;
                 temporalStormNoticeRetry = 0f;
@@ -158,44 +156,96 @@ namespace CompanionsMod
                 temporalStormNoticeRetry = 20f;
             }
 
-            // La prioridad de salida del agua y retirada médica se resuelve antes de llegar
-            // aquí. Combat/Flee pueden interrumpir StormSafety y volverán a él al terminar.
-            bool claimedStormSafety = TaskCoordinatorTryClaim(AutonomyIntent.StormSafety,
-                stormActive ? "protegerse durante una tormenta temporal" : "volver con el dueño antes de la tormenta");
-
-            if (fleeing)
+            // StormSafety es la tarea propietaria durante toda la tormenta. Combat se
+            // ejecuta como subacción del motor normal, sin reclamar/preemptar al padre.
+            // Así el coordinador no alterna StormSafety ↔ Combat cada vez que cambia
+            // la validación de un objetivo o entra un daño reciente.
+            bool claimedStormSafety = coordinatedTaskOwner == AutonomyIntent.StormSafety
+                || TaskCoordinatorTryClaim(AutonomyIntent.StormSafety,
+                    stormActive ? "protegerse durante una tormenta temporal" : "volver con el dueño antes de la tormenta");
+            if (justEntered)
             {
-                if (TryFlee(dt, temporalStormFleeThreat))
+                if (fleeing)
                 {
-                    RecordAutonomyIntent(AutonomyIntent.Flee);
-                    return true;
+                    CompleteSurvivalLearningObservation(DecisionLearningAction.Flee,
+                        DecisionLearningOutcome.Interrupted);
+                    fleeing = false;
+                    fleeTimer = 0f;
+                    fleeThreatEntityId = 0L;
+                }
+                if (retreating)
+                {
+                    CompleteSurvivalLearningObservation(DecisionLearningAction.SurvivalHealthRetreat,
+                        DecisionLearningOutcome.Interrupted);
+                    retreating = false;
+                    healthRetreatFor = null;
+                    healthRetreatStand = null;
+                    healthRetreatRetry = 0f;
+                    healthAwaitingMedicine = false;
+                }
+                // El viaje a la cama también queda suspendido por la tormenta. No
+                // reanudar después un destino de sueño obsoleto: al terminar, la
+                // evaluación normal de descanso decidirá si vuelve a acostarse.
+                bedTrip = false;
+                bedFor = null;
+                bedStand = null;
+                bedPreparedPath = null;
+                bedRetryTimer = 0f;
+                damageResponseFleeActive = false;
+                Entity recentStormAttacker = FindNearestRecentDamageThreatForDefense();
+                if (recentStormAttacker != null && HasUsableCombatKit())
+                {
+                    damageResponseCombatActive = true;
+                    BeginDamageResponseLearning(recentStormAttacker);
+                }
+                StopNav();
+                Log("durante la tormenta no huiré ni iniciaré retirada médica; defenderé junto al dueño con mi equipo disponible");
+            }
+
+            if (!claimedStormSafety && coordinatedTaskOwner != AutonomyIntent.StormSafety)
+            {
+                // Una emergencia de prioridad superior (por ejemplo WaterEscape) no
+                // puede ser desplazada por la protección temporal ni por su subacción Combat.
+                temporalStormCombatActive = false;
+                return true;
+            }
+
+            // El daño recibido durante la tormenta se convierte siempre en respuesta
+            // de combate si existe equipo; nunca permite que DamageResponse reactive Flee.
+            Entity stormDamageThreat = FindNearestRecentDamageThreatForDefense();
+            if (stormDamageThreat != null || damageResponseFleeActive)
+            {
+                damageResponseFleeActive = false;
+                if (HasUsableCombatKit())
+                {
+                    damageResponseCombatActive = true;
+                    BeginDamageResponseLearning(stormDamageThreat);
                 }
             }
 
-            // La defensa se habilita durante la tormenta para todos los roles, incluso
-            // Guardia en Follow/Pause. Su burbuja es local al dueño y al propio NPC.
-            if (TryFight(stormDefense: true))
+            // La defensa se habilita para todos los roles, incluso Guardia en Follow/Pause.
+            // TryFight conserva el motor normal: arco a distancia y melee al entrar en rango.
+            bool combatActionActive = TryFight(stormDefense: true,
+                damageResponse: damageResponseCombatActive, preferredThreat: stormDamageThreat);
+            temporalStormCombatActive = combatActionActive && (fighting || bowDrawing);
+
+            // HiredCritical retorna inmediatamente cuando StormSafety está activo, por
+            // lo que la fase MedicalCare normal nunca llega a ejecutarse. Invocarla aquí
+            // después de resolver el tick de combate permite curación/comida en ventanas
+            // seguras sin reclamar MedicalCare ni quitarle el control a Combat.
+            TickSurvivalMedicalCare();
+
+            if (combatActionActive)
             {
-                temporalStormCombatActive = fighting || bowDrawing
-                    || coordinatedTaskOwner == AutonomyIntent.Combat;
-                RecordAutonomyIntent(AutonomyIntent.Combat);
+                // El motor Combat está actuando, pero StormSafety conserva la propiedad
+                // de la sesión y será quien reanude la profesión al terminar la tormenta.
+                RecordAutonomyIntent(AutonomyIntent.StormSafety);
                 return true;
             }
             temporalStormCombatActive = false;
 
-            if (temporalStormSafetyFleeRequested)
-            {
-                temporalStormSafetyFleeRequested = false;
-                Entity fleeThreat = temporalStormFleeThreat;
-                if (TryFlee(dt, fleeThreat))
-                {
-                    RecordAutonomyIntent(AutonomyIntent.Flee);
-                    return true;
-                }
-            }
-
-            // Si un combate/huida ya poseía el turno cuando terminó el escaneo, su
-            // coordinador habrá reanudado StormSafety. Reintentar la reclamación es barato.
+            // Si Combat terminó o no hay amenaza alcanzable, se retoma la permanencia junto
+            // al dueño. Reintentar la reclamación es barato tras resolver cualquier amenaza.
             if (!claimedStormSafety && coordinatedTaskOwner != AutonomyIntent.StormSafety)
                 claimedStormSafety = TaskCoordinatorTryClaim(AutonomyIntent.StormSafety,
                     "reanudar protección temporal tras resolver una amenaza");
@@ -215,7 +265,6 @@ namespace CompanionsMod
                 bedPreparedPath = null;
                 bedRetryTimer = 0f;
             }
-            TickTemporalStormFoodMaintenance();
             CancelBowDraw();
             SetHeld(null);
 
@@ -286,40 +335,12 @@ namespace CompanionsMod
             return true;
         }
 
-        void YieldStormDefenseToFlee(Entity threat, string reason)
-        {
-            temporalStormSafetyFleeRequested = true;
-            temporalStormFleeThreat = threat;
-
-            // Combat y Flee comparten prioridad. Si Combat ya era propietario de la
-            // sesión, debe liberar expresamente el turno para que la huida pueda
-            // reclamarlo en este mismo tick (también en Guardia/Escolta).
-            temporalStormCombatActive = false;
-            if (fighting)
-            {
-                fighting = false;
-                CancelBowDraw();
-                bowFiringStand = null;
-                bowFiringTargetEntityId = 0;
-                bowMeleeFallbackTargetEntityId = 0;
-                SetHeld(null);
-                StopNav();
-                TraceCombatTargetLost(reason ?? "defensa temporal cedida a huida");
-            }
-
-            if (comp?.IsHired == true && coordinatedTaskOwner == AutonomyIntent.Combat)
-                TaskCoordinatorComplete(AutonomyIntent.Combat, "defensa temporal cedida a huida");
-
-            LogCd("storm-defense-yield", 5f,
-                (reason ?? "amenaza peligrosa") + "; cedo la defensa y priorizo escapar durante la tormenta");
-        }
-
         /// <summary>
-        /// Permite comer durante la protección sin llamar TickEatingIfNeeded(), que
-        /// reinicia el Job activo. Así se conserva el objetivo suspendido para retomarlo
-        /// al terminar la tormenta. No consume comida durante combate o huida.
+        /// Recupera la saciedad hasta el umbral general del 70 % durante StormSafety,
+        /// sin llamar al flujo normal de Eating, que reinicia Job. Conserva la ventana
+        /// segura de consumo incluso cuando Combat sigue siendo el propietario.
         /// </summary>
-        void TickTemporalStormFoodMaintenance()
+        void TickTemporalStormFoodMaintenance(double nearestHostileDistance = double.MaxValue)
         {
             bool hasFood = HasFood();
             if (hungerBlocked && hasFood && satLocal < HungerEmergencyResume)
@@ -332,12 +353,19 @@ namespace CompanionsMod
                 Say("msg-food-recovered", 120f);
             }
 
-            float threshold = EntityBehaviorCompanion.MaxSaturation * 0.80f;
+            // StormSafety conserva la ventana segura de consumo, pero usa el mismo
+            // disparador general: comenzar por debajo del 70 % y detenerse al recuperarlo.
+            float threshold = EntityBehaviorCompanion.MaxSaturation * SurvivalNeedsStartFraction;
             if (satLocal >= threshold || !hasFood) eating = false;
             else eating = true;
 
+            // El arco no usa actionCd: su intervalo seguro ocurre durante bowReloadTimer.
+            // En melee se reutiliza el hueco de recuperación entre golpes.
+            bool attackWindowOpen = !fighting || (!bowDrawing
+                && (actionCd > 0.05f || bowReloadTimer > 0.05f));
+            bool hostileTooClose = !fighting && nearestHostileDistance <= 2.5d;
             if (!eating || satLocal < 0f || satLocal >= threshold || !hasFood
-                || fighting || fleeing || eatCd > 0f)
+                || fleeing || !attackWindowOpen || hostileTooClose || eatCd > 0f)
                 return;
 
             if (TryEat(ref satLocal))
@@ -353,5 +381,6 @@ namespace CompanionsMod
                 eatCd = 8f;
             }
         }
+
     }
 }
