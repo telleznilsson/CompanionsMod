@@ -225,12 +225,48 @@ namespace CompanionsMod
 
         bool HasUsableCombatKit()
         {
-            return FindWeaponSlot()?.Itemstack != null || HasCombatBowAndAmmo();
+            return FindWeaponSlot()?.Itemstack != null || HasCombatRangedAttackReady();
+        }
+
+        bool IsGroundCombatTargetOutsideMeleeSwitchRange(Entity target)
+        {
+            if (target == null || !target.Alive || IsFlyingCombatTarget(target)
+                || entity?.Pos?.XYZ == null) return false;
+            double centerDistance = entity.Pos.XYZ.DistanceTo(target.Pos.XYZ);
+            return CombatMeleeBodyDistance(target, centerDistance) > GroundMeleeSwitchDistance;
+        }
+
+        long GetCombatTargetRetryDelayMs(Entity target, int failureCount,
+            bool searchIncomplete, bool closeCombatValidation)
+        {
+            int failures = Math.Max(1, failureCount);
+            long delay = searchIncomplete
+                ? (closeCombatValidation
+                    ? Math.Min(4000L, 1000L * failures)
+                    : Math.Min(8000L, 2000L * failures))
+                : Math.Min(15000L, 5000L * failures);
+
+            // Un fallo A* incompleto del Guardia puede volver a validarse tras un
+            // margen corto; una búsqueda agotada sí merece el backoff progresivo
+            // completo. Esta regla debe ser idéntica en el selector y en el fallback
+            // melee para que una ruta negativa no cambie de plazo según quién la guarde.
+            if (searchIncomplete && IsGuardWorkProfile() && target != null
+                && !IsFlyingCombatTarget(target))
+                delay = Math.Min(delay, 3500L);
+
+            return Math.Max(750L, delay);
+        }
+
+        long GetCombatTargetRetryCapMs(Entity target, bool searchComplete, bool searchAttempted)
+        {
+            if (!searchAttempted || !IsGuardWorkProfile() || target == null
+                || IsFlyingCombatTarget(target)) return long.MaxValue;
+            return searchComplete ? 15000L : 3500L;
         }
 
         void CacheTemporarilyUnengageableCombatTarget(Entity target, long retryMs,
             BlockPos guardCenter, bool searchComplete = false,
-            Vec3d localCenter = null, double localRadius = 0d)
+            Vec3d localCenter = null, double localRadius = 0d, bool searchAttempted = false)
         {
             if (target == null) return;
             long nowMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
@@ -238,6 +274,23 @@ namespace CompanionsMod
                 out CombatPathCacheEntry previous)
                 && !previous.Safe
                 && CombatPathContextMatches(previous, guardCenter, localCenter, localRadius);
+            bool preserveRejectedStands = combatPathCache.TryGetValue(target.EntityId,
+                out CombatPathCacheEntry previousStandState)
+                && HasReusableRejectedCombatMeleeStands(previousStandState, target,
+                    guardCenter, localCenter, localRadius, nowMs);
+            int failureCount = hasPreviousInSameContext
+                ? Math.Max(1, previous.FailureCount + 1) : 1;
+            if (searchAttempted || searchComplete)
+            {
+                double targetDistance = entity?.Pos?.XYZ != null && target.Pos?.XYZ != null
+                    ? entity.Pos.XYZ.DistanceTo(target.Pos.XYZ) : double.MaxValue;
+                bool closeCombatValidation = targetDistance <= 6d;
+                retryMs = GetCombatTargetRetryDelayMs(target, failureCount,
+                    searchIncomplete: !searchComplete,
+                    closeCombatValidation: closeCombatValidation);
+            }
+            long retryCap = GetCombatTargetRetryCapMs(target, searchComplete, searchAttempted);
+            if (retryCap != long.MaxValue) retryMs = Math.Min(retryMs, retryCap);
             combatPathCache[target.EntityId] = new CombatPathCacheEntry
             {
                 Safe = false,
@@ -253,9 +306,15 @@ namespace CompanionsMod
                 LocalCenterY = localCenter?.Y ?? 0d,
                 LocalCenterZ = localCenter?.Z ?? 0d,
                 LocalRadius = localRadius,
+                AStarSearchAttempted = searchAttempted || searchComplete,
                 AStarSearchComplete = searchComplete,
-                FailureCount = hasPreviousInSameContext ? Math.Max(1, previous.FailureCount + 1) : 1,
-                RetryAtMs = nowMs + retryMs
+                MeleeRangeRecheckPending = IsGroundCombatTargetOutsideMeleeSwitchRange(target),
+                FailureCount = failureCount,
+                RetryAtMs = nowMs + Math.Max(750L, retryMs),
+                RejectedMeleeStands = preserveRejectedStands
+                    ? new List<Vec3d>(previousStandState.RejectedMeleeStands) : null,
+                RejectedMeleeStandsUntilMs = preserveRejectedStands
+                    ? previousStandState.RejectedMeleeStandsUntilMs : 0L
             };
         }
     }

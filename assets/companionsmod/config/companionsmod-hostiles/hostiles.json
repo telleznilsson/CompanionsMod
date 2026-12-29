@@ -36,12 +36,15 @@
       ]
     },
     {
-      "_mod": "Outlaw Mod: Reborn 1.0.2 (sus entidades viven en el dominio game): bandidos, desertores, saqueadores y sabuesos salvajes atacan al jugador. Cazadores furtivos, milicianos y sabuesos de caza son neutrales hasta que golpean (ver retaliatoryWhenAttacked).",
+      "_mod": "Outlaw Mod 1.4.0 (modid outlawmod122; sus 13 entidades viven en el dominio game): bandidos, desertores (arquero, soldado, abanderado y caballero), saqueadores, cazadores furtivos, milicianos y ambos sabuesos llevan la etiqueta hostile y listan al jugador como objetivo de sus tareas de combate. Las reglas también valen para Outlaw Mod: Reborn 1.0.x, que usa los mismos códigos.",
       "match": [
         "game:bandit-*",
         "game:deserter-*",
         "game:looter",
-        "game:hound-feral"
+        "game:poacher-*",
+        "game:yeoman-*",
+        "game:hound-feral",
+        "game:hound-hunting"
       ]
     },
     {
@@ -80,9 +83,6 @@
     }
   },
   "retaliatoryWhenAttacked": [
-    "dstnpc:poacher-*",
-    "game:poacher-*",
-    "game:yeoman-*",
-    "game:hound-hunting"
+    "dstnpc:poacher-*"
   ]
 }

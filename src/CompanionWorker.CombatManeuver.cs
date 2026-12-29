@@ -41,7 +41,7 @@ namespace CompanionsMod
             {
                 ResetJob();
             }
-            if (sleeping) WakeUp();
+            if (sleeping && temporalStormSafetyActive) WakeUp();
             MaintainOffhandItem();
             Log("hostil detectado; combato");
         }

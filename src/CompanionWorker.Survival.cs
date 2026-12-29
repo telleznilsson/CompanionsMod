@@ -27,6 +27,9 @@ namespace CompanionsMod
         readonly Dictionary<DecisionLearningAction, SurvivalLearningObservation> survivalLearningObservations =
             new Dictionary<DecisionLearningAction, SurvivalLearningObservation>();
 
+        const float NightSleepArmorTierThreshold = 2.5f;
+        const float NightSleepImmediateThreatRadius = 4.0f;
+
         const string PreservationTrappedAttribute = "companion:preservationTrapped";
         const string PreservationExitHeightAttribute = "companion:preservationExitHeight";
         const string PreservationDimensionAttribute = "companion:preservationDimension";
@@ -65,6 +68,8 @@ namespace CompanionsMod
                     EnsurePreservationStateLoaded();
                     if (entity.Swimming || entity.FeetInLiquid)
                     {
+                        if (sleeping || bedTrip)
+                            CancelSleepState("salida de emergencia del agua", wakeCommittedSleep: true);
                         waterDryTimer = 0f;
                         waterDrySamples = 0;
                         if (comp.IsHired && !TaskCoordinatorTryClaim(AutonomyIntent.WaterEscape,
@@ -129,9 +134,8 @@ namespace CompanionsMod
                     return false;
 
                 case SurvivalMotorPhase.HiredCritical:
-                    // La tormenta se evalúa antes de retirada médica/huida/respuesta de daño.
-                    // Así, una amenaza durante la protección pasa al motor Combat y nunca
-                    // permite que Flee o HealthRetreat expulsen la defensa junto al dueño.
+                    // StormSafety se evalúa antes de cualquier compromiso de sueño. Si la
+                    // tormenta comienza, despierta y conserva la defensa junto al propietario.
                     if (TickTemporalStormSafety(dt))
                     {
                         if (temporalStormSafetyActive)
@@ -141,6 +145,41 @@ namespace CompanionsMod
                     if (!temporalStormSafetyActive)
                         CompleteSurvivalLearningObservation(DecisionLearningAction.SurvivalStormSafety,
                             DecisionLearningOutcome.Success);
+
+                    // Una vez dormido, Sleep es un compromiso hasta las 06:00. Solo lo
+                    // cancelan el amanecer, una orden explícita, Escolta, tormenta, agua o KO.
+                    // Las detecciones normales, el combate proactivo, la huida y el rescate
+                    // no pueden levantarlo ni hacer que oscile entre dormir y combatir.
+                    if (sleeping)
+                    {
+                        bool sleepCommitmentStillValid = IsNight()
+                            && order != CompanionOrder.Follow
+                            && order != CompanionOrder.Pause
+                            && !escortMode;
+                        if (sleepCommitmentStillValid)
+                        {
+                            if (coordinatedTaskOwner != AutonomyIntent.Sleep)
+                                TaskCoordinatorTryClaim(AutonomyIntent.Sleep,
+                                    "mantener el descanso nocturno comprometido");
+                            if (entity.AnimManager != null
+                                && !entity.AnimManager.IsAnimationActive("sleep"))
+                                entity.AnimManager.StartAnimation("sleep");
+                            RecordAutonomyIntent(AutonomyIntent.Sleep);
+                            return true;
+                        }
+
+                        bool naturalMorningWake = !IsNight();
+                        WakeUp(naturalMorningWake);
+                        if (coordinatedTaskOwner == AutonomyIntent.Sleep)
+                            TaskCoordinatorComplete(AutonomyIntent.Sleep, naturalMorningWake
+                                ? "amaneció; finaliza el descanso comprometido"
+                                : "una orden explícita o el modo Escolta requiere despertar");
+                    }
+
+                    // Un viaje pendiente a la cama sí es interrumpible. Si ya no se
+                    // cumplen las condiciones del descanso, liberar su ruta y su turno.
+                    if (bedTrip && !ShouldPrioritizeNightSleep(order, escortMode))
+                        CancelSleepState("el viaje a la cama dejó de ser aplicable", wakeCommittedSleep: false);
 
                     Entity recentDamageThreat = FindNearestRecentDamageThreatForDefense();
                     bool damageResponsePending = recentDamageThreat != null
@@ -161,7 +200,7 @@ namespace CompanionsMod
 
                     // Daño real de un atacante hostil interrumpe cualquier profesión y
                     // cualquier orden (incluidos Seguir/Pausa). El rol elige la respuesta:
-                    // Guardian/defensa cercana combate; los perfiles productivos se retiran.
+                    // Guardian y trabajos con defensa cercana combaten; los demás perfiles productivos se retiran.
                     // El estado de trabajo se conserva para reanudarse al despejar la zona.
                     if (damageResponsePending)
                     {
@@ -181,6 +220,24 @@ namespace CompanionsMod
                             RecordAutonomyIntent(AutonomyIntent.Flee);
                             return true;
                         }
+                    }
+
+                    // El descanso nocturno se decide antes del escaneo proactivo de
+                    // hostiles: un NPC con protección insuficiente no sale a perseguir
+                    // amenazas lejanas. Se conserva defensa/huida ante presión inmediata
+                    // y se atienden primero rescate y recuperación ambiental.
+                    bool nightRestPrecheckedCriticalTasks = false;
+                    if (!damageResponsePending
+                        && CanAttemptNightSleep(order, escortMode))
+                    {
+                        nightRestPrecheckedCriticalTasks = true;
+                        if (TickRescueCompanion(dt))
+                        {
+                            RecordAutonomyIntent(AutonomyIntent.Rescue);
+                            return true;
+                        }
+                        if (TickPreservationRecovery(dt, order)) return true;
+                        if (TryStartNightSleep(role, order, escortMode)) return true;
                     }
 
                     if ((role == CompanionRole.Guardian && (escortMode || order != CompanionOrder.Follow))
@@ -204,19 +261,92 @@ namespace CompanionsMod
                         return true;
                     }
 
-                    if (TickRescueCompanion(dt))
+                    if (!nightRestPrecheckedCriticalTasks)
                     {
-                        RecordAutonomyIntent(AutonomyIntent.Rescue);
-                        return true;
+                        if (TickRescueCompanion(dt))
+                        {
+                            RecordAutonomyIntent(AutonomyIntent.Rescue);
+                            return true;
+                        }
+                        if (TickPreservationRecovery(dt, order)) return true;
                     }
-                    if (TickPreservationRecovery(dt, order)) return true;
                     return false;
             }
             return false;
         }
 
+        bool ShouldPrioritizeNightSleep(CompanionOrder order, bool escortMode)
+        {
+            if (comp?.IsHired != true || !IsNight() || temporalStormSafetyActive
+                || comp.BedPos == null || escortMode
+                || order == CompanionOrder.Follow || order == CompanionOrder.Pause)
+                return false;
+
+            float averageArmorTier = comp.GetAverageArmorTier();
+            EntityBehaviorHealth health = entity?.GetBehavior<EntityBehaviorHealth>();
+            float healthFraction = health != null && health.MaxHealth > 0f
+                ? health.Health / health.MaxHealth : 1f;
+
+            // El promedio ponderado casco/pecho/piernas ya existente se reutiliza para
+            // clasificar la protección. Un equipo medio inferior a 2.5 prioriza cama;
+            // incluso con buena armadura, una salud inferior al 70 % también favorece
+            // el descanso si no hay una amenaza inmediata.
+            return averageArmorTier < NightSleepArmorTierThreshold
+                || healthFraction < SurvivalNeedsStartFraction;
+        }
+
+        bool HasImmediateNightSleepThreat()
+        {
+            if (sapi?.World == null || entity?.Pos == null) return false;
+            Entity threat = sapi.World.GetNearestEntity(entity.Pos.XYZ,
+                NightSleepImmediateThreatRadius, NightSleepImmediateThreatRadius,
+                candidate => candidate != null
+                    && candidate.EntityId != entity.EntityId
+                    && candidate.Pos.Dimension == entity.Pos.Dimension
+                    && IsHostile(candidate)
+                    && !ShouldIgnoreUndergroundHostileForWork(candidate));
+            return threat != null;
+        }
+
+        bool CanAttemptNightSleep(CompanionOrder order, bool escortMode)
+        {
+            if (!ShouldPrioritizeNightSleep(order, escortMode)) return false;
+            if (hungerBlocked || (eating && HasFood())
+                || fighting || bowDrawing || stoneCharging || fleeing || retreating || guardThreatRetreating
+                || damageResponseCombatActive || damageResponseFleeActive
+                || combatTargetValidationPending || combatSleepHoldTimer > 0f
+                || temporalStormSafetyActive) return false;
+            if (bedRetryTimer > 0f && !bedTrip) return false;
+            return !HasImmediateNightSleepThreat();
+        }
+
+        bool TryStartNightSleep(CompanionRole role, CompanionOrder order, bool escortMode)
+        {
+            if (!CanAttemptNightSleep(order, escortMode)) return false;
+            if (!TaskCoordinatorTryClaim(AutonomyIntent.Sleep,
+                "protección insuficiente o salud baja durante la noche; priorizar descanso"))
+                return false;
+
+            if (role == CompanionRole.Guardian && guardVisitActive)
+                CancelGuardVisit(true);
+
+            if (DoSleep())
+            {
+                RecordAutonomyIntent(AutonomyIntent.Sleep);
+                return true;
+            }
+
+            TaskCoordinatorComplete(AutonomyIntent.Sleep,
+                "no hay acceso confirmado a la cama; se conserva la actividad normal");
+            return false;
+        }
+
         void TickSurvivalMedicalCare()
         {
+            // La curación normal no consume objetos mientras el compañero cumple su
+            // descanso comprometido. StormSafety despierta antes y usa su ventana médica.
+            if (sleeping && !temporalStormSafetyActive) return;
+
             if (temporalStormSafetyActive)
             {
                 // Durante la tormenta la medicina no reclama MedicalCare ni altera
@@ -240,10 +370,11 @@ namespace CompanionsMod
                 // el arco o cuando el siguiente golpe melee ya está listo. Por debajo
                 // del 30% la curación es emergencia y no espera a esa ventana.
                 // En melee actionCd abre el hueco entre golpes; con arco, el hueco
-                // equivalente es bowReloadTimer después del disparo. No esperar a que
-                // fighting sea false: un arquero puede mantener Combat activo durante toda la tormenta.
-                bool combatRecoveryWindow = !bowDrawing
-                    && (actionCd > 0.05f || bowReloadTimer > 0.05f);
+                // arco y piedra usan enfriamientos separados; ambos abren una ventana
+                // de recuperación, pero solo el arco ocupa la mano secundaria.
+                // No esperar a que fighting sea false: el combate puede seguir activo.
+                bool combatRecoveryWindow = !bowDrawing && !stoneCharging
+                    && (actionCd > 0.05f || bowReloadTimer > 0.05f || stoneThrowTimer > 0.05f);
                 bool medicalWindowOpen = criticalWound || (fighting
                     ? combatRecoveryWindow
                     : !immediatePressure);
@@ -348,8 +479,8 @@ namespace CompanionsMod
                 || !IsHostile(attacker)) return;
 
             bool useCombatResponse = comp.Role == CompanionRole.Guardian
-                || (comp.Role == CompanionRole.Harvester && comp.Order == CompanionOrder.Work
-                    && comp.RecollectionCloseDefense);
+                || (CompanionRoleRules.SupportsCloseWorkDefense(comp.Role)
+                    && comp.Order == CompanionOrder.Work && comp.RecollectionCloseDefense);
             if (useCombatResponse)
             {
                 damageResponseCombatActive = true;

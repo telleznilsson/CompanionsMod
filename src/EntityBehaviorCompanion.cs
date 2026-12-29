@@ -84,12 +84,44 @@ namespace CompanionsMod
         {
             base.OnEntityLoaded();
             CompanionAppearance.PrepareEntity(entity);
+            EnsureCompanionMaxHealth();
         }
 
         public override void OnEntitySpawn()
         {
             base.OnEntitySpawn();
             CompanionAppearance.PrepareEntity(entity);
+            EnsureCompanionMaxHealth();
+        }
+
+        void EnsureCompanionMaxHealth()
+        {
+            if (entity?.Api?.Side != EnumAppSide.Server || entity.Attributes == null) return;
+            const string migrationKey = "companionsmod:health18-migrated";
+            if (entity.Attributes.GetBool(migrationKey, false)) return;
+
+            EntityBehaviorHealth health = entity.GetBehavior<EntityBehaviorHealth>();
+            if (health == null) return;
+
+            // En entidades antiguas el JSON nuevo puede haber establecido ya MaxHealth=18
+            // antes de ejecutar esta migración, aunque el valor de Health guardado siga
+            // expresado sobre el máximo histórico de 15. Por eso el marcador persistente,
+            // y no solo MaxHealth, decide si la conversión ya se realizó.
+            float oldMaximum = health.MaxHealth > 0f && health.MaxHealth < 18f
+                ? health.MaxHealth : 15f;
+
+            // No reducir entidades que ya superen 18 por efectos externos/modificaciones.
+            if (health.MaxHealth > 18f)
+            {
+                entity.Attributes.SetBool(migrationKey, true);
+                return;
+            }
+
+            float currentFraction = Math.Max(0f, Math.Min(1f, health.Health / Math.Max(0.01f, oldMaximum)));
+            health.MaxHealth = 18f;
+            health.Health = Math.Max(0f, Math.Min(18f, currentFraction * 18f));
+            entity.Attributes.SetBool(migrationKey, true);
+            entity.WatchedAttributes.MarkAllDirty();
         }
 
         public override void Initialize(EntityProperties properties, JsonObject attributes)
@@ -159,12 +191,12 @@ namespace CompanionsMod
         public string OwnerUid => entity.WatchedAttributes.GetString(KeyOwner, "");
         public bool IsHired => OwnerUid != "";
 
-        internal void RegisterBowProjectileImpact(Entity projectileEntity, Entity hitTarget)
+        internal void RegisterRangedProjectileImpact(Entity projectileEntity, Entity hitTarget)
         {
             if (!IsHired || projectileEntity == null || hitTarget == null
                 || projectileEntity is not IProjectile projectile
                 || !ReferenceEquals(projectile.FiredBy, entity)) return;
-            worker?.RegisterBowProjectileImpact(projectileEntity, hitTarget);
+            worker?.RegisterRangedProjectileImpact(projectileEntity, hitTarget);
         }
 
         internal void RegisterRetaliatoryHostile(Entity attacker)
@@ -1247,7 +1279,7 @@ namespace CompanionsMod
                     // En Escolta no se muestra ni se usa, pero no se pierde la selección anterior.
                     entity.WatchedAttributes.SetInt(radiusKey, selectedRadius);
                     entity.WatchedAttributes.MarkPathDirty(radiusKey);
-                    if (selectedRole == CompanionRole.Harvester)
+                    if (CompanionRoleRules.SupportsCloseWorkDefense(selectedRole))
                     {
                         entity.WatchedAttributes.SetBool(KeyRecollectionCloseDefense, recollectionCloseDefense);
                         entity.WatchedAttributes.MarkPathDirty(KeyRecollectionCloseDefense);
@@ -1287,6 +1319,8 @@ namespace CompanionsMod
                     if (selectedRole == CompanionRole.Lumberjack)
                     {
                         Notify(player, Lang.GetL(lang, "companionsmod:msg-work-config-set-lumberjack", selectedRadius));
+                        if (recollectionCloseDefense)
+                            Notify(player, Lang.GetL(lang, "companionsmod:msg-recollection-close-defense-enabled"));
                     }
                     else if (selectedRole == CompanionRole.Harvester)
                     {

@@ -5,7 +5,10 @@ namespace CompanionsMod
 {
     public partial class CompanionWorker
     {
-        // Compromiso temporal por objetivo: arco a distancia, melee en contacto.
+        const float GroundMeleeSwitchDistance = 5.0f;
+
+        // Compromiso temporal por objetivo: ataque a distancia (arco/piedra) lejos,
+        // melee en contacto.
         // No consulta preferencias neuronales ni inicia maniobras de alejamiento.
         // La histéresis solo evita alternancias cerca del umbral al volver a arco.
         long combatStyleTargetEntityId;
@@ -27,7 +30,7 @@ namespace CompanionsMod
 
         bool ResolveCombatStyleCommitment(Entity foe, bool rangedEquipmentReady,
             bool meleeWeaponAvailable, bool flyingTarget, bool flyingTargetMeleeReachable,
-            double meleeBodyDistance, float meleeSwitchDistance)
+            double meleeBodyDistance, float meleeSwitchDistance, bool rangedUsesStone)
         {
             if (foe == null) return false;
 
@@ -47,7 +50,8 @@ namespace CompanionsMod
                 combatStylePendingUseBow = false;
                 combatStyleUseBow = desiredBow;
                 LogCd("combat-style-distance-initial-" + foe.EntityId, 4f,
-                    "estilo inicial por distancia: " + (combatStyleUseBow ? "arco" : "melee")
+                    "estilo inicial por distancia: " + (combatStyleUseBow
+                        ? (rangedUsesStone ? "lanzamiento de piedra" : "arco") : "melee")
                     + "; separación corporal=" + meleeBodyDistance.ToString("0.0")
                     + "; umbral melee=" + meleeSwitchDistance.ToString("0.0"));
                 return combatStyleUseBow;
@@ -101,7 +105,7 @@ namespace CompanionsMod
             combatStylePendingSinceMs = 0L;
             combatStylePendingUseBow = false;
             LogCd("combat-style-distance-bow-" + foe.EntityId, 3f,
-                "recupero arco porque el objetivo mantiene distancia larga; distancia="
+                "recupero el ataque a distancia porque el objetivo mantiene separación larga; distancia="
                 + meleeBodyDistance.ToString("0.0") + "; estabilidad=" + pendingElapsedMs + " ms");
             return true;
         }

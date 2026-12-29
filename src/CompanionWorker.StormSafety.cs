@@ -88,6 +88,7 @@ namespace CompanionsMod
                         {
                             fighting = false;
                             CancelBowDraw();
+                            CancelStoneCharge();
                             bowFiringStand = null;
                             bowFiringTargetEntityId = 0;
                             SetHeld(null);
@@ -107,6 +108,7 @@ namespace CompanionsMod
                     combatNavigationLocalRadius = 0d;
                     combatSleepHoldTimer = 0f;
                     CancelBowDraw();
+                    CancelStoneCharge();
                     StopNav();
 
                     if (coordinatedTaskOwner == AutonomyIntent.StormSafety)
@@ -131,6 +133,10 @@ namespace CompanionsMod
             temporalStormSafetyActive = true;
             if (justEntered)
             {
+                // La aproximación de tormenta tiene prioridad aunque no aparezca
+                // ningún enemigo ese tick: despertar aquí evita dormir durante StormSafety.
+                if (sleeping || bedTrip)
+                    CancelSleepState("aproximación de tormenta temporal", wakeCommittedSleep: true);
                 temporalStormHomeStand = null;
                 temporalStormHomeStandRetry = 0f;
                 temporalStormNoticeRetry = 0f;
@@ -183,14 +189,7 @@ namespace CompanionsMod
                     healthRetreatRetry = 0f;
                     healthAwaitingMedicine = false;
                 }
-                // El viaje a la cama también queda suspendido por la tormenta. No
-                // reanudar después un destino de sueño obsoleto: al terminar, la
-                // evaluación normal de descanso decidirá si vuelve a acostarse.
-                bedTrip = false;
-                bedFor = null;
-                bedStand = null;
-                bedPreparedPath = null;
-                bedRetryTimer = 0f;
+                // El estado de cama ya fue cerrado por CancelSleepState arriba.
                 damageResponseFleeActive = false;
                 Entity recentStormAttacker = FindNearestRecentDamageThreatForDefense();
                 if (recentStormAttacker != null && HasUsableCombatKit())
@@ -227,7 +226,7 @@ namespace CompanionsMod
             // TryFight conserva el motor normal: arco a distancia y melee al entrar en rango.
             bool combatActionActive = TryFight(stormDefense: true,
                 damageResponse: damageResponseCombatActive, preferredThreat: stormDamageThreat);
-            temporalStormCombatActive = combatActionActive && (fighting || bowDrawing);
+            temporalStormCombatActive = combatActionActive && (fighting || bowDrawing || stoneCharging);
 
             // HiredCritical retorna inmediatamente cuando StormSafety está activo, por
             // lo que la fase MedicalCare normal nunca llega a ejecutarse. Invocarla aquí
@@ -359,10 +358,11 @@ namespace CompanionsMod
             if (satLocal >= threshold || !hasFood) eating = false;
             else eating = true;
 
-            // El arco no usa actionCd: su intervalo seguro ocurre durante bowReloadTimer.
+            // Arco y piedra tienen enfriamientos separados; ambos abren una ventana
+            // fisiológica segura. Solo el arco bloquea la mano secundaria.
             // En melee se reutiliza el hueco de recuperación entre golpes.
-            bool attackWindowOpen = !fighting || (!bowDrawing
-                && (actionCd > 0.05f || bowReloadTimer > 0.05f));
+            bool attackWindowOpen = !fighting || (!bowDrawing && !stoneCharging
+                && (actionCd > 0.05f || bowReloadTimer > 0.05f || stoneThrowTimer > 0.05f));
             bool hostileTooClose = !fighting && nearestHostileDistance <= 2.5d;
             if (!eating || satLocal < 0f || satLocal >= threshold || !hasFood
                 || fleeing || !attackWindowOpen || hostileTooClose || eatCd > 0f)

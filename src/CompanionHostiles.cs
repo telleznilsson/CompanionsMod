@@ -58,6 +58,7 @@ namespace CompanionsMod
             public readonly List<string> RetaliatoryWhenAttacked = new List<string>();
             public readonly List<string> Files = new List<string>();
             public readonly ConcurrentDictionary<string, bool> Cache = new ConcurrentDictionary<string, bool>();
+            public readonly ConcurrentDictionary<string, bool> ExplicitCache = new ConcurrentDictionary<string, bool>();
             public readonly ConcurrentDictionary<string, bool> RetaliatoryCache = new ConcurrentDictionary<string, bool>();
         }
 
@@ -152,6 +153,44 @@ namespace CompanionsMod
             if (code == null || string.IsNullOrEmpty(code.Path)) return false;
             Snapshot s = snap;
             return s.Cache.GetOrAdd(code.ToString(), _ => Evaluate(s, code));
+        }
+
+        /// <summary>
+        /// Hostilidad definida expresamente por archivos JSON, sin los prefijos vanilla.
+        /// Sirve para NPC/agentes de mods que no activan Entity.IsCreature, sin reabrir
+        /// el filtro a proyectiles vanilla como bowtorn:* que comparten esos prefijos.
+        /// </summary>
+        public static bool IsExplicitHostileCode(AssetLocation code)
+        {
+            if (code == null || string.IsNullOrEmpty(code.Path)) return false;
+            Snapshot s = snap;
+            return s.ExplicitCache.GetOrAdd(code.ToString(), _ => EvaluateExplicit(s, code));
+        }
+
+        static bool EvaluateExplicit(Snapshot s, AssetLocation code)
+        {
+            foreach (string pattern in s.NeverHostile)
+                if (MatchCode(pattern, code)) return false;
+            foreach (string pattern in s.RetaliatoryWhenAttacked)
+                if (MatchCode(pattern, code)) return false;
+
+            foreach (HostileRule rule in s.Rules)
+            {
+                bool hit = false;
+                foreach (string pattern in rule.Match)
+                {
+                    if (MatchCode(pattern, code)) { hit = true; break; }
+                }
+                if (!hit) continue;
+
+                bool excluded = false;
+                foreach (string pattern in rule.Exclude)
+                {
+                    if (MatchCode(pattern, code)) { excluded = true; break; }
+                }
+                if (!excluded) return true;
+            }
+            return false;
         }
 
         static bool Evaluate(Snapshot s, AssetLocation code)

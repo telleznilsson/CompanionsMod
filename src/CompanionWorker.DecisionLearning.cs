@@ -63,6 +63,7 @@ namespace CompanionsMod
             public long DeadlineMs;
             public long LaunchedAtMs;
             public long SupervisorGeneration;
+            public bool IsBow;
             public float[] Features;
         }
         readonly Dictionary<long, PendingBowAimShot> pendingBowAimShots =
@@ -367,6 +368,7 @@ namespace CompanionsMod
                 if (!hasShield && CompanionGear.IsShieldItem(collectible)) hasShield = true;
 
                 if (!CompanionGear.IsBowItem(collectible) && !CompanionGear.IsArrowItem(stack)
+                    && !CompanionGear.IsThrowingStoneItem(stack)
                     && !CompanionGear.IsShieldItem(collectible))
                 {
                     float attackPower = CompanionCompat.AttackPower(stack);
@@ -393,12 +395,12 @@ namespace CompanionsMod
             decisionLearningAgentContext[6] = NormalizeLearning(bestWeaponPower / 12d);
             decisionLearningAgentContext[7] = NormalizeLearning(bestWorkToolTier / 4d);
             decisionLearningAgentContext[8] = hasShield ? 1f : 0f;
-            decisionLearningAgentContext[9] = HasCompatibleBowAndAmmoForLearning(inventory) ? 1f : 0f;
+            decisionLearningAgentContext[9] = GetRangedEquipmentLearningType(inventory);
         }
 
-        bool HasCompatibleBowAndAmmoForLearning(InventoryGeneric inventory)
+        float GetRangedEquipmentLearningType(InventoryGeneric inventory)
         {
-            if (inventory == null) return false;
+            if (inventory == null) return 0f;
             ItemStack bow = null;
             ItemSlot assignedBow = inventory[CompanionGear.BowSlot];
             if (CompanionGear.IsBowItem(assignedBow?.Itemstack?.Collectible)
@@ -413,21 +415,31 @@ namespace CompanionsMod
                     break;
                 }
             }
-            if (bow == null) return false;
 
+            if (bow != null)
+            {
+                for (int i = 0; i < CompanionGear.ArrowCount; i++)
+                {
+                    ItemStack arrow = inventory[CompanionGear.ArrowStart + i]?.Itemstack;
+                    if (CompanionGear.IsArrowItem(arrow) && arrow.StackSize > 0
+                        && CompanionGear.AmmoFits(bow, arrow)) return 1f;
+                }
+                foreach (ItemSlot slot in ToolCandidates())
+                {
+                    ItemStack arrow = slot?.Itemstack;
+                    if (CompanionGear.IsArrowItem(arrow) && arrow.StackSize > 0
+                        && CompanionGear.AmmoFits(bow, arrow)) return 1f;
+                }
+            }
+
+            // El canal ya existía como indicador binario de equipo a distancia. El valor
+            // intermedio diferencia piedras de arco sin desplazar índices ni invalidar pesos.
             for (int i = 0; i < CompanionGear.ArrowCount; i++)
             {
-                ItemStack arrow = inventory[CompanionGear.ArrowStart + i]?.Itemstack;
-                if (CompanionGear.IsArrowItem(arrow) && arrow.StackSize > 0
-                    && CompanionGear.AmmoFits(bow, arrow)) return true;
+                ItemStack assignedProjectile = inventory[CompanionGear.ArrowStart + i]?.Itemstack;
+                if (CompanionGear.IsThrowingStoneItem(assignedProjectile)) return 0.5f;
             }
-            foreach (ItemSlot slot in ToolCandidates())
-            {
-                ItemStack arrow = slot?.Itemstack;
-                if (CompanionGear.IsArrowItem(arrow) && arrow.StackSize > 0
-                    && CompanionGear.AmmoFits(bow, arrow)) return true;
-            }
-            return false;
+            return 0f;
         }
 
         static float NormalizeLearning(double value)
@@ -1128,7 +1140,8 @@ namespace CompanionsMod
                 out float awarenessCoverage, out float hazardDensity, out float liquidDensity);
             double vertical = foe.Pos.Y - position.Y;
             if (action == DecisionLearningAction.Bow
-                || action == DecisionLearningAction.CombatBowAim)
+                || action == DecisionLearningAction.CombatBowAim
+                || action == DecisionLearningAction.CombatStoneAim)
                 lineOfSight = HasClearShotFrom(position, foe);
             double targetKind = GetLearningEnemyArchetype(foe);
             double closingSpeed = 0d, verticalSpeed = 0d, strafeSpeed = 0d;
@@ -1151,7 +1164,8 @@ namespace CompanionsMod
                 awarenessCoverage, hazardDensity, liquidDensity, GetOwnHealthFraction(),
                 GetTargetHealthFraction(foe), GetOwnHorizontalSpeedFeature(),
                 GetTargetSpeedFeature(foe),
-                (action == DecisionLearningAction.Bow || action == DecisionLearningAction.CombatBowAim)
+                (action == DecisionLearningAction.Bow || action == DecisionLearningAction.CombatBowAim
+                    || action == DecisionLearningAction.CombatStoneAim)
                     ? (lineOfSight ? 0.95d : 0.05d)
                     : (lineOfSight ? 0.85d : 0.15d), position);
             ApplyCombatEnvironmentLearningFeatures(features, position, action, lineOfSight);
@@ -1397,31 +1411,47 @@ namespace CompanionsMod
         }
 
         float[] BuildBowAimLearningFeatures(Entity target, Vec3d origin, double distance,
-            bool lineOfSight, ItemStack bowStack, ItemStack arrowStack)
+            bool lineOfSight, ItemStack bowStack, ItemStack arrowStack, bool stoneProjectile = false)
         {
+            DecisionLearningAction aimAction = stoneProjectile
+                ? DecisionLearningAction.CombatStoneAim
+                : DecisionLearningAction.CombatBowAim;
             float[] features = BuildCombatPositionLearningFeatures(target,
-                DecisionLearningAction.CombatBowAim, origin, distance, lineOfSight);
+                aimAction, origin, distance, lineOfSight);
             if (features == null) return null;
 
             // Distancia logísticamente acotada, sin un alcance máximo artificial.
             // Conserva resolución a corta/media distancia y diferencia contextos lejanos.
             double safeDistance = Math.Max(0d, distance);
             features[21] = NormalizeLearning(safeDistance / (safeDistance + 24d));
-            features[24] = NormalizeLearning(CompanionCompat.BowDamageTier(bowStack?.Collectible) / 4d);
-            features[28] = NormalizeLearning(CompanionCompat.ProjectileDamage(arrowStack?.Collectible) / 12d);
-            features[31] = NormalizeLearning(1d - CompanionCompat.ArrowBreakChance(arrowStack));
+            features[24] = stoneProjectile ? 0f
+                : NormalizeLearning(CompanionCompat.BowDamageTier(bowStack?.Collectible) / 4d);
+            // La roca vanilla recibe su daño contundente desde CollectibleBehaviorThrowable,
+            // no necesariamente desde atributos del collectible. Codificar el punto
+            // documentado para que el modelo no la confunda con un proyectil sin daño.
+            features[28] = stoneProjectile ? NormalizeLearning(1d / 12d)
+                : NormalizeLearning(CompanionCompat.ProjectileDamage(arrowStack?.Collectible) / 12d);
+            features[31] = stoneProjectile ? 1f
+                : NormalizeLearning(1d - CompanionCompat.ArrowBreakChance(arrowStack));
+            if (stoneProjectile)
+            {
+                // La racha de fallos del supervisor solo describe el comportamiento del arco;
+                // no debe degradar ni sesgar la puntería de piedras.
+                features[58] = 0f;
+            }
             // BuildCombatPositionLearningFeatures ya codifica línea de tiro y modula
             // la calidad por el espacio de maniobra; no sobrescribir ese contexto aquí.
             return features;
         }
 
-        double GetLearnedBowAngularSpread(float[] features, out float confidence, out float expectedRisk)
+        double GetLearnedBowAngularSpread(float[] features, out float confidence, out float expectedRisk,
+            double initialSpread = 0.035d)
         {
             confidence = 0f;
             expectedRisk = 0.5f;
-            // Sin historial se empieza con dispersión moderada. Los impactos confirmados
-            // reducen gradualmente el riesgo predicho y, por tanto, el ángulo de dispersión.
-            const double initialSpread = 0.035d;
+            // Arco y piedra comparten el aprendizaje de puntería, pero la piedra comienza
+            // con un cono más amplio y nunca hereda precisión de flechas por defecto.
+            initialSpread = Math.Max(0.008d, Math.Min(0.20d, initialSpread));
             if (features == null
                 || !TryPredictDecisionRisk(features, out expectedRisk, out confidence))
                 return initialSpread;
@@ -1442,7 +1472,8 @@ namespace CompanionsMod
             return spread;
         }
 
-        void RegisterPendingBowAimShot(Entity projectile, Entity target, float[] features, double flightTicks)
+        void RegisterPendingBowAimShot(Entity projectile, Entity target, float[] features, double flightTicks,
+            bool isBow = true)
         {
             if (projectile == null || target == null || features == null || sapi?.World == null) return;
             long id = projectile.EntityId;
@@ -1477,11 +1508,12 @@ namespace CompanionsMod
                 DeadlineMs = launchedAtMs + timeoutMs,
                 LaunchedAtMs = launchedAtMs,
                 SupervisorGeneration = combatSupervisorEngagementGeneration,
+                IsBow = isBow,
                 Features = (float[])features.Clone()
             };
         }
 
-        internal void RegisterBowProjectileImpact(Entity projectile, Entity hitTarget)
+        internal void RegisterRangedProjectileImpact(Entity projectile, Entity hitTarget)
         {
             if (projectile == null || hitTarget == null || sapi?.World == null) return;
             if (!pendingBowAimShots.TryGetValue(projectile.EntityId, out PendingBowAimShot observation)) return;
@@ -1490,13 +1522,14 @@ namespace CompanionsMod
                 ? DecisionLearningOutcome.Success : DecisionLearningOutcome.ExecutionFailure;
             RecordDecisionOutcome(observation.Features, outcome,
                 outcome == DecisionLearningOutcome.Success ? 0f : 0.45f);
-            RecordCombatSupervisorBowAimOutcome(observation.TargetEntityId,
-                observation.LaunchedAtMs, observation.SupervisorGeneration, outcome);
+            if (observation.IsBow)
+                RecordCombatSupervisorBowAimOutcome(observation.TargetEntityId,
+                    observation.LaunchedAtMs, observation.SupervisorGeneration, outcome);
             pendingBowAimShots.Remove(projectile.EntityId);
-            LogCd("bow-aim-attributed-" + projectile.EntityId, 1f,
+            LogCd("ranged-aim-attributed-" + projectile.EntityId, 1f,
                 outcome == DecisionLearningOutcome.Success
-                    ? "puntería: impacto confirmado de mi flecha contra el objetivo previsto"
-                    : "puntería: mi flecha impactó otra entidad; fallo atribuible al contexto de tiro");
+                    ? "puntería: impacto confirmado de mi proyectil contra el objetivo previsto"
+                    : "puntería: mi proyectil impactó otra entidad; fallo atribuible al contexto de tiro");
         }
 
         void TickPendingBowAimShots()
@@ -1529,8 +1562,9 @@ namespace CompanionsMod
                 if (!outcome.HasValue) continue;
                 RecordDecisionOutcome(observation.Features, outcome.Value,
                     outcome.Value == DecisionLearningOutcome.ExecutionFailure ? 0.45f : 0.35f);
-                RecordCombatSupervisorBowAimOutcome(observation.TargetEntityId,
-                    observation.LaunchedAtMs, observation.SupervisorGeneration, outcome.Value);
+                if (observation.IsBow)
+                    RecordCombatSupervisorBowAimOutcome(observation.TargetEntityId,
+                        observation.LaunchedAtMs, observation.SupervisorGeneration, outcome.Value);
                 if (completed == null) completed = new List<long>();
                 completed.Add(entry.Key);
             }

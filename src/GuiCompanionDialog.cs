@@ -437,7 +437,7 @@ namespace CompanionsMod
                 Role = (int)selectedWorkRole,
                 Option = selectedWorkRole == CompanionRole.Guardian ? (int)selectedGuardianMode : 0,
                 Radius = selectedWorkRadius,
-                RecollectionCloseDefense = selectedWorkRole == CompanionRole.Harvester
+                RecollectionCloseDefense = CompanionRoleRules.SupportsCloseWorkDefense(selectedWorkRole)
                     && selectedRecollectionCloseDefense
             });
             showWorkConfig = false;
@@ -468,8 +468,8 @@ namespace CompanionsMod
             double radiusLabelY = harvester || lumberjack ? 112 : guardian ? 150 : 78;
             double radiusButtonY = harvester || lumberjack ? 138 : guardian ? 176 : 104;
             double summaryY = harvester || lumberjack ? 182 : guardian ? 220 : 148;
-            double defenseY = harvester ? 214 : 0;
-            double actionY = harvester ? 250 : lumberjack ? 220 : guardian ? 258 : 188;
+            double defenseY = harvester || lumberjack ? 214 : 0;
+            double actionY = harvester || lumberjack ? 250 : guardian ? 258 : 188;
             if (guardian && !guardianGuardMode) { summaryY = 150; actionY = 188; }
 
             ElementBounds radiusLabel = ElementBounds.Fixed(0, radiusLabelY, 440, 22);
@@ -536,7 +536,7 @@ namespace CompanionsMod
                     .AddSmallButton(r2, () => SelectWorkRadius(radius2), radiusB)
                     .AddSmallButton(r3, () => SelectWorkRadius(radius3), radiusC)
                     .AddStaticText(summaryText, CairoFont.WhiteDetailText(), summary);
-                if (harvester)
+                if (CompanionRoleRules.SupportsCloseWorkDefense(selectedWorkRole))
                     compo = compo.AddSmallButton(defenseText, () => ToggleRecollectionCloseDefense(), defense);
             }
             else

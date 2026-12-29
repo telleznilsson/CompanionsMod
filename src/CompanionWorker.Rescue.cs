@@ -194,12 +194,15 @@ namespace CompanionsMod
         {
             if (fighting || fleeing || retreating || guardThreatRetreating
                 || combatDiagnosticTargetEntityId != 0L
-                || combatTargetValidationPending || bowDrawing
-                || (IsGuardWorkProfile() && guardCombatThreatPresent)
+                || combatTargetValidationPending || bowDrawing || stoneCharging
                 || coordinatedTaskOwner == AutonomyIntent.Combat
                 || coordinatedTaskOwner == AutonomyIntent.Flee)
                 return false;
 
+            // La presencia bruta del radar del Guardia puede cubrir todo GuardianRadius
+            // (por ejemplo, 40 bloques) e incluir hostiles sin ruta. Para el rescate basta
+            // con comprobar el peligro real junto al rescatista y al aliado, además de los
+            // estados Combat/Flee activos comprobados arriba.
             if (HasHostilesNearForRescue(entity.Pos.XYZ, entity)) return false;
             if (target != null && HasHostilesNearForRescue(target.Pos.XYZ, target)) return false;
             return true;

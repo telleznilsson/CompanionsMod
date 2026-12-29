@@ -10,6 +10,17 @@ namespace CompanionsMod
         Guardian = 3     // Guardián
     }
 
+    internal static class CompanionRoleRules
+    {
+        // The same close-work defense motor is available to both productive roles.
+        // Keep the persisted RecollectionCloseDefense key/packet field for save and
+        // network compatibility; this helper defines which roles may use that flag.
+        public static bool SupportsCloseWorkDefense(CompanionRole role)
+        {
+            return role == CompanionRole.Harvester || role == CompanionRole.Lumberjack;
+        }
+    }
+
     public enum CompanionAction
     {
         Hire = 0,           // Pagar servicios (o renovar)

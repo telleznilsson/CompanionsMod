@@ -11,19 +11,6 @@ namespace CompanionsMod
         enum PlantWorkKind { None, Grass }
         enum PlantWorkPhase { Idle, Search, Validate, Approach, Execute, Verify }
 
-        sealed class PlantPathSearchState
-        {
-            public readonly Dictionary<(int x, int y, int z), NodeRec> All =
-                new Dictionary<(int x, int y, int z), NodeRec>();
-            public readonly PriorityQueue<NodeRec, double> Open =
-                new PriorityQueue<NodeRec, double>();
-            public readonly List<Edge> Edges = new List<Edge>(32);
-            public Vec3d Destination;
-            public double Tolerance;
-            public int Expanded;
-            public bool Completed;
-            public NavigationLearningSearchCache Learning = new NavigationLearningSearchCache();
-        }
 
         sealed class PlantWorkSkippedTargetState
         {
@@ -108,7 +95,7 @@ namespace CompanionsMod
         // debe confirmarlas antes de que el compañero empiece a caminar.
         List<(Vec3d stand, double score)> plantWorkStandCandidates;
         int plantWorkStandCandidateCursor;
-        PlantPathSearchState plantPathSearch;
+        IncrementalPathSearchState plantPathSearch;
 
 
         bool QueuePlantWorkOwnerNotice(string key, float cooldown, params object[] extra)
@@ -680,11 +667,11 @@ namespace CompanionsMod
                 if (plantPathSearch != null)
                 {
                     List<PathStep> preparedPath;
-                    bool pathComplete = AdvancePlantPathSearch(plantPathSearch,
+                    bool pathComplete = AdvanceIncrementalPathSearch(plantPathSearch,
                         PlantWorkPathExpansionsPerTick, PlantWorkPathMaxExpansions, out preparedPath);
                     if (!pathComplete) return false;
 
-                    PlantPathSearchState completedSearch = plantPathSearch;
+                    IncrementalPathSearchState completedSearch = plantPathSearch;
                     int completedExpansions = completedSearch?.Expanded ?? 0;
                     int remainingOpen = completedSearch?.Open.Count ?? 0;
                     bool stoppedAtBudget = completedExpansions >= PlantWorkPathMaxExpansions
@@ -738,8 +725,8 @@ namespace CompanionsMod
                     var candidate = plantWorkStandCandidates[plantWorkStandCandidateCursor++];
                     blockedCells.Clear();
                     lastPlanNoStart = false;
-                    plantPathSearch = new PlantPathSearchState();
-                    if (!BeginPlantPathSearch(plantPathSearch, entity.Pos.XYZ, candidate.stand, 0.8))
+                    plantPathSearch = new IncrementalPathSearchState();
+                    if (!BeginIncrementalPathSearch(plantPathSearch, entity.Pos.XYZ, candidate.stand, 0.8))
                     {
                         plantPathSearch = null;
                         if (lastPlanNoStart)

@@ -54,7 +54,7 @@ namespace CompanionsMod
         string TaskCoordinatorProfileTasks()
         {
             if (comp == null || !comp.IsHired) return "sin-tareas-profesionales";
-            string shared = "seguridad/supervivencia coordinada; curación puntual; mantenimiento fisiológico continuo;";
+            string shared = "seguridad/supervivencia coordinada; curación puntual; mantenimiento fisiológico continuo; descanso nocturno si la armadura es insuficiente o la salud baja (hasta amanecer);";
             if (comp.Order == CompanionOrder.Pause) return shared + " pausa";
             if (comp.Order == CompanionOrder.Follow) return shared + " seguir, desollado cercano";
             if (comp.Role == CompanionRole.Guardian)
@@ -64,11 +64,15 @@ namespace CompanionsMod
                 if (comp.Order == CompanionOrder.Work)
                     return shared + " combate, desollado, depósito, retorno, patrulla, visita, exploración";
             }
-            if (comp.Role == CompanionRole.Harvester && comp.Order == CompanionOrder.Work)
-                return shared + " corte de hierba, desollado, depósito (incluye entrega al propietario)"
+            if (CompanionRoleRules.SupportsCloseWorkDefense(comp.Role)
+                && comp.Order == CompanionOrder.Work)
+            {
+                string workTasks = comp.Role == CompanionRole.Harvester
+                    ? " corte de hierba, desollado, depósito (incluye entrega al propietario)"
+                    : " tala, desollado, depósito";
+                return shared + workTasks
                     + (comp.RecollectionCloseDefense ? ", defensa cercana" : string.Empty);
-            if (comp.Role == CompanionRole.Lumberjack && comp.Order == CompanionOrder.Work)
-                return shared + " tala, desollado, depósito";
+            }
             return shared + comp.Order;
         }
 
@@ -90,6 +94,7 @@ namespace CompanionsMod
             TraceCombatTargetLost(combatResetReason);
             ClearDeferredCombatTarget(combatResetReason);
             combatTargetValidationPending = false;
+            combatPositionSearch = null;
             combatPathScanCd = 0f;
             combatPathCache.Clear();
             combatNavigationGuardContextKnown = false;
@@ -162,7 +167,6 @@ namespace CompanionsMod
                 case AutonomyIntent.NavigationRecovery:
                 case AutonomyIntent.StormSafety:
                 case AutonomyIntent.HungerRecovery:
-                case AutonomyIntent.Sleep:
                 case AutonomyIntent.GuardReturn:
                 case AutonomyIntent.GuardVisit:
                 case AutonomyIntent.GuardPatrol:
@@ -202,13 +206,12 @@ namespace CompanionsMod
                     return escortMode && order != CompanionOrder.Pause;
                 case AutonomyIntent.Combat:
                     return (role == CompanionRole.Guardian && (escortMode || order != CompanionOrder.Follow))
-                        || (role == CompanionRole.Harvester && order == CompanionOrder.Work
-                            && comp.RecollectionCloseDefense);
+                        || (CompanionRoleRules.SupportsCloseWorkDefense(role)
+                            && order == CompanionOrder.Work && comp.RecollectionCloseDefense);
                 case AutonomyIntent.Flee:
                     return role != CompanionRole.Guardian && order != CompanionOrder.Follow;
                 case AutonomyIntent.Sleep:
-                    return !escortMode && order != CompanionOrder.Follow
-                        && order != CompanionOrder.Pause && comp.BedPos != null;
+                    return sleeping || ShouldPrioritizeNightSleep(order, escortMode);
                 case AutonomyIntent.FollowOwner:
                     return order == CompanionOrder.Follow;
                 case AutonomyIntent.ManualPause:
@@ -280,11 +283,11 @@ namespace CompanionsMod
                     return waterEscapeActive || entity.Swimming || entity.FeetInLiquid || swimming;
                 case AutonomyIntent.Combat:
                     // Combat solo permanece dueño mientras exista una acción de combate
-                    // real o una retirada táctica activa del Guardia. La presencia bruta
-                    // de hostiles sin ruta bloquea tareas sensibles (p. ej. desollado),
-                    // pero no puede retener Combat ni congelar navegación/seguimiento.
+                    // real, una respuesta a daño clasificada como combate o una retirada
+                    // táctica activa del Guardia. La presencia bruta del radar es una señal
+                    // aparte: no mantiene Combat ni sustituye las puertas locales de tareas.
                     // damageResponseFleeActive pertenece exclusivamente a Flee.
-                    return fighting || bowDrawing || damageResponseCombatActive
+                    return fighting || bowDrawing || stoneCharging || damageResponseCombatActive
                         || (comp?.Role == CompanionRole.Guardian && guardThreatRetreating);
                 case AutonomyIntent.Flee:
                     return fleeing || damageResponseFleeActive;
@@ -338,6 +341,19 @@ namespace CompanionsMod
         bool TaskCoordinatorCanInterrupt(AutonomyIntent current, AutonomyIntent requested, bool capacityRequired)
         {
             if (current == AutonomyIntent.None || current == requested) return true;
+
+            // Un descanso ya iniciado es un compromiso hasta el amanecer. Solo las
+            // emergencias ambientales absolutas y las órdenes explícitas pueden
+            // desplazarlo; enemigos detectados, rescates, hambre o navegación no lo
+            // despiertan. WaterEscape y StormSafety cancelan la persistencia antes
+            // de reclamar su tarea.
+            if (current == AutonomyIntent.Sleep && sleeping)
+            {
+                return requested == AutonomyIntent.Dead
+                    || requested == AutonomyIntent.WaterEscape
+                    || requested == AutonomyIntent.StormSafety
+                    || IsTaskCommandOverride(requested);
+            }
 
             // Las emergencias también respetan su jerarquía. Antes cualquier emergencia
             // podía expulsar a otra sin comparar prioridad, dejando que el orden de Tick
@@ -594,13 +610,30 @@ namespace CompanionsMod
                 && depPhase != DepPhase.Approach) return false;
             if (IsTaskEmergency(coordinatedTaskOwner)
                 && IsCoordinatedTaskRuntimeValid(coordinatedTaskOwner)) return false;
-            // El Guardia no desolla mientras exista cualquier hostil dentro de su
-            // zona defensiva: primero concluye el combate, luego procesa los cadáveres.
+            // La presencia bruta del radar no equivale a un combate ejecutable.
+            // guardCombatThreatPresent también es true para hostiles cuyo A* agotó
+            // las posiciones de ataque y están en backoff; bloquear el desollado por
+            // esa señal dejaba al Guardia parado indefinidamente ante enemigos
+            // inaccesibles (por ejemplo, en otra planta o tras geometría cerrada).
+            // Combat/Flee/retirada y respuesta real a daño conservan su prioridad por
+            // el propietario de emergencia y estos estados activos.
+            bool guardCombatActionActive = IsGuardWorkProfile()
+                && (fighting || bowDrawing || stoneCharging || fleeing || guardThreatRetreating
+                    || damageResponseCombatActive || damageResponseFleeActive
+                    || (coordinatedTaskOwner == AutonomyIntent.Combat
+                        && IsCoordinatedTaskRuntimeValid(AutonomyIntent.Combat))
+                    || (coordinatedTaskOwner == AutonomyIntent.Flee
+                        && IsCoordinatedTaskRuntimeValid(AutonomyIntent.Flee)));
+            if (guardCombatActionActive)
+            {
+                LogCd("skin-blocked-by-active-combat", 15f,
+                    "pospongo desollado: el Guardia mantiene una acción de combate, retirada o respuesta defensiva activa");
+                return false;
+            }
             if (IsGuardWorkProfile() && guardCombatThreatPresent)
             {
-                LogCd("skin-blocked-by-combat", 15f,
-                    "pospongo desollado: el Guardia conserva prioridad de combate mientras detecte hostiles en su zona");
-                return false;
+                LogCd("skin-allowed-unreachable-threat", 15f,
+                    "permito continuar el desollado: hay hostiles detectados, pero ninguno mantiene Combat/Flee ni una respuesta defensiva activa; la presencia sin ruta confirmada no bloquea la tarea");
             }
             if (IsEscortCombatProfile() && cachedEscortHostilePresence)
             {

@@ -134,6 +134,21 @@ namespace CompanionsMod
             return (attr != null && attr.Exists) || IsArrowItem(stack.Collectible);
         }
 
+        /// <summary>Roca suelta vanilla que puede lanzarse a mano; excluye ladrillos y bloques trabajados.</summary>
+        public static bool IsThrowingStoneItem(CollectibleObject collectible)
+        {
+            string path = collectible?.Code?.Path;
+            return collectible?.Code?.Domain == "game"
+                && !string.IsNullOrEmpty(path)
+                && path.StartsWith("stone-", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool IsThrowingStoneItem(ItemStack stack)
+        {
+            return stack?.Collectible != null && stack.StackSize > 0
+                && IsThrowingStoneItem(stack.Collectible) && !IsArrowItem(stack);
+        }
+
         /// <summary>Objetos que pueden ocupar visualmente la mano secundaria como fuente de luz.</summary>
         public static bool IsOffhandLightItem(CollectibleObject c)
         {
@@ -187,7 +202,7 @@ namespace CompanionsMod
             CollectibleObject c = st?.Collectible;
             if (c == null) return false;
             if (CompanionCompat.ToolOf(c) != null || CompanionCompat.IsConfiguredWeapon(c)
-                || IsBagItem(c) || IsBowItem(c) || IsArrowItem(st) || IsOffhandItem(c)
+                || IsBagItem(c) || IsBowItem(c) || IsArrowItem(st) || IsThrowingStoneItem(st) || IsOffhandItem(c)
                 || IsFoodItem(c) || IsHealItem(c)) return true;
             if (CompanionDress.TryGetDressType(st, out EnumCharacterDressType t) && CompanionDress.IsArmorType(t)) return true;
             return false;
@@ -267,7 +282,7 @@ namespace CompanionsMod
                 return CompanionGear.IsHealItem(c);
             if (slotId == CompanionGear.BowSlot) return CompanionGear.IsBowItem(c);
             if (slotId >= CompanionGear.ArrowStart && slotId < CompanionGear.ArrowStart + CompanionGear.ArrowCount)
-                return CompanionGear.IsArrowItem(stack);
+                return CompanionGear.IsArrowItem(stack) || CompanionGear.IsThrowingStoneItem(stack);
             if (slotId == CompanionGear.OffhandSlot) return CompanionGear.IsOffhandItem(c);
 
             if (slotId >= CompanionGear.Armor1 && slotId <= CompanionGear.Armor3)

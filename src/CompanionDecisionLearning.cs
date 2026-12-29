@@ -22,6 +22,7 @@ namespace CompanionsMod
         Door,
         Melee,
         Bow,
+        Ranged = Bow,
         Flee,
         Separate,
         SurvivalHealthRetreat = 8,
@@ -29,11 +30,14 @@ namespace CompanionsMod
         SurvivalWaterEscape = 10,
         HarvestGrass = 11,
         SurvivalStormSafety = 12,
+        // Índice 13 se comparte entre dominios: Rescue en Survival y StoneAim en Combat.
+        // El one-hot de dominio mantiene ambos aprendizajes completamente separados.
         SurvivalRescue = 13,
+        CombatStoneAim = 13,
         SurvivalRecovery = 14,
-        // El mismo índice que SurvivalRecovery, aislado por el dominio Combat.
-        // No amplía ActionCount ni cambia el formato persistido.
-        CombatBowAim = 14,
+        // El índice 14 conserva la puntería de arco histórica dentro del dominio Combat.
+        CombatRangedAim = 14,
+        CombatBowAim = CombatRangedAim,
         Other = 15,
         CombatTargetPriority = Other,
         DialogueDaily = Walk,
@@ -282,10 +286,11 @@ namespace CompanionsMod
                 return !IsSurvivalAction(action);
             if (action >= (int)DecisionLearningAction.SurvivalHealthRetreat
                 && action <= (int)DecisionLearningAction.SurvivalWaterEscape) return true;
-            // El slot 14 solo deja de estar retirado en Combat para el aprendizaje
-            // de puntería. En Survival mantiene su significado de Recovery.
+            // Los slots 13 y 14 se usan en Combat para punterías diferenciadas.
+            // En Survival mantienen sus significados Rescue y Recovery.
             if (domain == (int)DecisionLearningDomain.Combat
-                && action == (int)DecisionLearningAction.CombatBowAim) return false;
+                && (action == (int)DecisionLearningAction.CombatStoneAim
+                    || action == (int)DecisionLearningAction.CombatRangedAim)) return false;
             if (domain == (int)DecisionLearningDomain.Navigation
                 && action == (int)DecisionLearningAction.NavigationWaterTransition) return false;
             if (action >= (int)DecisionLearningAction.SurvivalStormSafety
@@ -683,7 +688,8 @@ namespace CompanionsMod
             bool combatAction = action == (int)DecisionLearningAction.Melee
                 || action == (int)DecisionLearningAction.Bow
                 || action == (int)DecisionLearningAction.Separate
-                || action == (int)DecisionLearningAction.CombatBowAim
+                || action == (int)DecisionLearningAction.CombatRangedAim
+                || action == (int)DecisionLearningAction.CombatStoneAim
                 || action == (int)DecisionLearningAction.CombatTargetPriority;
             if (!combatAction) return false;
 
@@ -694,11 +700,13 @@ namespace CompanionsMod
                 return action == (int)DecisionLearningAction.Bow
                     || action == (int)DecisionLearningAction.Melee
                     || action == (int)DecisionLearningAction.Separate
-                    || action == (int)DecisionLearningAction.CombatBowAim;
+                    || action == (int)DecisionLearningAction.CombatRangedAim
+                    || action == (int)DecisionLearningAction.CombatStoneAim;
             if (outcome == DecisionLearningOutcome.WorldBlocked)
                 return action == (int)DecisionLearningAction.Melee
                     || action == (int)DecisionLearningAction.Separate
-                    || action == (int)DecisionLearningAction.CombatBowAim;
+                    || action == (int)DecisionLearningAction.CombatRangedAim
+                    || action == (int)DecisionLearningAction.CombatStoneAim;
             return false;
         }
 
@@ -1044,7 +1052,9 @@ namespace CompanionsMod
             if (domain == (int)DecisionLearningDomain.Survival
                 && action == (int)DecisionLearningAction.SurvivalDamageResponse) return "DamageResponse";
             if (domain == (int)DecisionLearningDomain.Combat
-                && action == (int)DecisionLearningAction.CombatBowAim) return "BowAim";
+                && action == (int)DecisionLearningAction.CombatStoneAim) return "StoneAim";
+            if (domain == (int)DecisionLearningDomain.Combat
+                && action == (int)DecisionLearningAction.CombatRangedAim) return "RangedAim";
             if (domain == (int)DecisionLearningDomain.Navigation
                 && action == (int)DecisionLearningAction.NavigationWaterTransition) return "WaterTransition";
             switch ((DecisionLearningAction)action)

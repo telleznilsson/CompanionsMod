@@ -69,7 +69,7 @@
   "dlg-food-title": "Comida (se la come)",
   "dlg-heal-title": "Curación (vendas)",
   "dlg-bow-title": "Arco",
-  "dlg-arrows-title": "Flechas",
+  "dlg-arrows-title": "Flechas y piedras",
   "dlg-offhand-title": "Segunda mano",
   "dlg-extra-title": "Espacio de mochilas (+{0} ranuras)",
   "dlg-warn-weapon": "No tiene un arma utilizable: se retirará en lugar de combatir desarmado.",
@@ -127,6 +127,7 @@
   "msg-food-stop-work": "{0}: no tengo comida y ya no puedo seguir trabajando. Me quedaré aquí y me defenderé si aparece un enemigo. Dame alimento para recuperarme.",
   "msg-trapped": "{0}: Estoy atrapado en una zona baja. Por favor, construye escaleras o un camino de bloques para que pueda salir.",
   "msg-hurt-stop-work": "{0}: estoy muy herido. No continuaré trabajando hasta que me des curación.",
+  "msg-guard-health-retreat": "{0}: Estoy herido. Me retiro a un lugar seguro para curarme; volveré cuando me haya recuperado.",
   "dlg-warn-lumberjack-tools": "El leñador necesita un hacha en su inventario (ranuras de herramientas o mochila).",
   "msg-axe-too-weak": "{0}: este árbol requiere un hacha de nivel superior. Por ahora lo dejaré.",
   "dlg-work-config-title": "Configurar trabajo: {0}",
@@ -154,6 +155,7 @@
   "msg-no-bow": "{0}: no tengo arco; combatiré cuerpo a cuerpo.",
   "msg-bow-broken": "{0}: se me ha roto el arco; continuaré cuerpo a cuerpo.",
   "msg-no-arrows": "{0}: me he quedado sin flechas; combatiré cuerpo a cuerpo.",
+  "msg-no-bow-stones": "{0}: no tengo un conjunto de arco y flechas utilizable; lanzaré piedras para mantener la distancia.",
   "msg-guard-need-help": "{0}: ¡Ayuda! No puedo enfrentar a {1} con mi equipo actual. Me retiro; necesito que vengas a ayudarme.",
   "msg-escort-need-help-1": "{0}: Lo siento, esta amenaza me supera. Necesito tu ayuda.",
   "msg-escort-need-help-2": "{0}: No puedo con este combate yo solo. ¡Ven a ayudarme, por favor!",
@@ -404,7 +406,7 @@
   "dialogue-ko-help-03": "No me dejes morir... ¡Ayúdame!",
   "dialogue-ko-thanks": "Gracias por salvarme. Pensé que no lo lograría.",
   "dlg-recollection-close-defense": "Defensa cercana",
-  "msg-recollection-close-defense-enabled": "Defensa cercana activada para el corte de hierba.",
+  "msg-recollection-close-defense-enabled": "Defensa cercana activada para este trabajo.",
   "msg-storm-warning": "{0}: se acerca una tormenta temporal. Interrumpo mi trabajo y vuelvo contigo para permanecer a tu lado.",
   "msg-storm-started": "{0}: la tormenta temporal ya ha comenzado. Me mantendré cerca de ti, combatiré las amenazas alcanzables y me retiraré si el peligro supera mi equipo.",
   "msg-storm-ended": "{0}: la tormenta temporal ha terminado. Retomaré mi profesión y el trabajo que dejé pendiente.",
@@ -490,5 +492,6 @@
   "dress-slot-emblem": "Emblema",
   "dress-slot-face": "Rostro",
   "dress-slot-waist": "Cintura",
-  "dress-slot-arm": "Brazos"
+  "dress-slot-arm": "Brazos",
+  "msg-guard-group-need-help": "{0}: ¡Varios enemigos me están rodeando! Retrocedo para reagruparme y necesito apoyo."
 }

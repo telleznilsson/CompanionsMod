@@ -69,7 +69,7 @@
   "dlg-food-title": "Food (it eats this)",
   "dlg-heal-title": "Healing (bandages)",
   "dlg-bow-title": "Bow",
-  "dlg-arrows-title": "Arrows",
+  "dlg-arrows-title": "Arrows and stones",
   "dlg-offhand-title": "Off hand",
   "dlg-extra-title": "Backpack storage (+{0} slots)",
   "dlg-warn-weapon": "No usable weapon: it will withdraw instead of fighting unarmed.",
@@ -129,6 +129,7 @@
   "msg-food-stop-work": "{0}: I have no food and can no longer keep working. I'll stay here and defend myself if an enemy appears. Please give me food so I can recover.",
   "msg-trapped": "{0}: I am trapped below the surrounding ground. Please build stairs or a block path so I can climb out.",
   "msg-hurt-stop-work": "{0}: I am badly hurt. I will not continue working until you give me healing supplies.",
+  "msg-guard-health-retreat": "{0}: I am badly hurt. I am retreating to a safer place to heal; I will return when I have recovered.",
   "dlg-warn-lumberjack-tools": "The Lumberjack needs an axe in its inventory (tool slots or backpack).",
   "msg-axe-too-weak": "{0}: this tree needs a stronger axe tier. I will leave it for now.",
   "dlg-work-config-title": "Configure work: {0}",
@@ -156,6 +157,7 @@
   "msg-no-bow": "{0}: I do not have a bow, so I will fight in melee.",
   "msg-bow-broken": "{0}: my bow has broken. I will continue in melee.",
   "msg-no-arrows": "{0}: I have no arrows, so I will fight in melee.",
+  "msg-no-bow-stones": "{0}: I do not have a usable bow-and-arrow set; I will throw stones to keep some distance.",
   "msg-guard-need-help": "{0}: Help! I cannot take on {1} with my current equipment. I am retreating; I need you to come help me.",
   "msg-escort-need-help-1": "{0}: I am sorry, this threat is beyond me. I need your help.",
   "msg-escort-need-help-2": "{0}: I cannot handle this fight alone. Please come help me!",
@@ -406,7 +408,7 @@
   "dialogue-ko-help-03": "Don't let me die... Please help me!",
   "dialogue-ko-thanks": "Thank you for saving me. I thought I wouldn't make it.",
   "dlg-recollection-close-defense": "Nearby defense",
-  "msg-recollection-close-defense-enabled": "Nearby defense enabled for grass cutting.",
+  "msg-recollection-close-defense-enabled": "Nearby defense enabled for this work role.",
   "msg-storm-warning": "{0}: a temporal storm is approaching. I am stopping work and returning to stay beside you.",
   "msg-storm-started": "{0}: the temporal storm has begun. I will stay near you, fight reachable threats, and retreat if the danger outmatches my equipment.",
   "msg-storm-ended": "{0}: the temporal storm has ended. I will resume my profession and the work I left unfinished.",
@@ -490,5 +492,6 @@
   "dress-slot-emblem": "Emblem",
   "dress-slot-face": "Face",
   "dress-slot-waist": "Waist",
-  "dress-slot-arm": "Arms"
+  "dress-slot-arm": "Arms",
+  "msg-guard-group-need-help": "{0}: Several enemies are closing in. I am falling back to regroup and need support."
 }

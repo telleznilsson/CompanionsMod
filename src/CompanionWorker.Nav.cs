@@ -123,7 +123,130 @@ namespace CompanionsMod
             }
         }
 
+        // Estado A* compartido por módulos que deben repartir el trabajo entre ticks.
+        // Se usa tanto en corte vegetal como en retirada táctica/médica del Guardia; las rutas
+        // resultantes se ejecutan con el mismo FollowPath/DoWalkStep que el A* síncrono.
+        sealed class IncrementalPathSearchState
+        {
+            public readonly Dictionary<(int x, int y, int z), NodeRec> All =
+                new Dictionary<(int x, int y, int z), NodeRec>();
+            public readonly PriorityQueue<NodeRec, double> Open =
+                new PriorityQueue<NodeRec, double>();
+            public readonly List<Edge> Edges = new List<Edge>(32);
+            public Vec3d Destination;
+            public double Tolerance;
+            public double GoalHeightTolerance = 1.25d;
+            public double LearningPenalty = 0.35d;
+            public bool RespectBlockedCells;
+            public System.Func<Vec3d, bool> NodeFilter;
+            public bool RequireDifferentStartNodeAsGoal;
+            public HashSet<(int, int, int)> BlockedCellsSnapshot;
+            public int Expanded;
+            // Incluye entradas obsoletas extraídas de Open: también consumen CPU y deben
+            // descontarse del presupuesto del tick aunque no lleguen a expandirse.
+            public int LastDequeued;
+            public bool Completed;
+            public NavigationLearningSearchCache Learning = new NavigationLearningSearchCache();
+        }
+
+        sealed class LocalThreatRetreatCandidate
+        {
+            public Vec3d Stand;
+            public float[] Features;
+            public double BaseScore;
+            public double LearnedPenalty;
+            public double Score;
+            public double Angle;
+        }
+
+        enum CombatPositionSearchMode : byte
+        {
+            Melee,
+            Bow,
+            Stone
+        }
+
+        enum CombatPositionSearchStatus : byte
+        {
+            Pending,
+            Found,
+            Failed
+        }
+
+        sealed class CombatPositionSearchCandidate
+        {
+            public Vec3d Stand;
+            public double Score;
+            public double BodyGap;
+            public double BaseScore;
+            public double LearnedPenalty;
+        }
+
+        sealed class CombatPositionSearchState
+        {
+            public long TargetEntityId;
+            public int TargetDimension;
+            public CombatPositionSearchMode Mode;
+            public bool FlyingTarget;
+            public Vec3d TargetPosition;
+            public Vec3d Origin;
+            public bool RadiusConstrained;
+            public int RadiusX, RadiusY, RadiusZ;
+            public float GuardRadius;
+            public Vec3d LocalCenter;
+            public double LocalRadius;
+            public readonly List<CombatPositionSearchCandidate> Candidates =
+                new List<CombatPositionSearchCandidate>();
+            public int CandidateIndex;
+            public int TotalExpanded;
+            public int CandidateExpansionLimit;
+            public int TotalExpansionLimit;
+            public bool SearchIncomplete;
+            public IncrementalPathSearchState ActivePath;
+            // La elección neuronal de arco conserva la comparación geométrica, pero
+            // valida esa alternativa con el mismo A* incremental antes de registrar
+            // NoteDecisionChanged. Nunca inicia un segundo A* síncrono.
+            public Vec3d GeometricBestBowStand;
+            public double GeometricBestBowBaseScore = double.MaxValue;
+            public double GeometricBestBowPenalty;
+            public double MinimumBowShotRange;
+            public bool HasBowDecisionLearning;
+            public bool ValidatingGeometricBowAlternative;
+            public int PendingBowCandidateIndex = -1;
+            public Vec3d PendingBowStand;
+            public List<PathStep> PendingBowRoute;
+            public long StartedAtMs;
+        }
+
+        sealed class LocalThreatRetreatSearchState
+        {
+            public long ThreatEntityId;
+            public Vec3d ThreatPosition;
+            public readonly List<LocalThreatRetreatCandidate> Candidates =
+                new List<LocalThreatRetreatCandidate>(3);
+            public int CandidateIndex;
+            public int TotalExpanded;
+            public IncrementalPathSearchState ActivePath;
+            public long StartedAtMs;
+            public Vec3d Origin;
+            public bool LearnedSelection;
+        }
+
+        const int LocalThreatRetreatExpansionsPerTick = 250;
+        // Hasta tres destinos direccionales comparten el mismo techo total; 10k no
+        // se concede por candidato. El presupuesto por tick permanece separado.
+        const int LocalThreatRetreatCandidateMaxExpansions = 3300;
+        const int LocalThreatRetreatTotalMaxExpansions = 10000;
+        const int LocalThreatRetreatMaxCandidates = 3;
+
+        // Los A* síncronos conservan su techo histórico; el motor incremental puede
+        // continuar hasta 10.000 expansiones distribuidas entre varios ticks.
         const int MaxExpand = 7000;
+        const int MaxIncrementalPathExpansions = 10000;
+        const int IncrementalPathExpansionsPerTickShared = 250;
+        long incrementalPathBudgetTickMs = long.MinValue;
+        int incrementalPathBudgetRemaining;
+        CombatPositionSearchState combatPositionSearch;
         const int WaterExitSearchRadius = 48;
         const int WaterExitExpansionsPerTick = 280;
         const int WaterExitMaxExpanded = 9000;
@@ -180,6 +303,10 @@ namespace CompanionsMod
         // se conserva hasta alcanzar el siguiente paso horizontal de salida.
         // No se comparte con Escolta, otros roles ni navegación fuera de Guardia.
         bool guardCombatClimbTransition;
+        LocalThreatRetreatSearchState guardThreatRetreatSearch;
+        // La retirada médica conserva su propio A* local para que no se mezcle con
+        // la maniobra táctica de Guardian ni con la ruta hacia cama/hogar.
+        LocalThreatRetreatSearchState healthThreatRetreatSearch;
         float doorWait, stepProg, stepNoProgress;
         double stepProgDistance = double.PositiveInfinity;
         Vec3d stepProgPos;
@@ -319,8 +446,10 @@ namespace CompanionsMod
         // =====================================================================
         // API usada por el resto del worker
         // =====================================================================
-        void GoTo(Vec3d target, float speed, float stopDist, double retarget = 1.0, bool keepMode = false)
+        void GoTo(Vec3d target, float speed, float stopDist, double retarget = 1.0, bool keepMode = false, bool combatPrecision = false)
         {
+            guardThreatRetreatSearch = null;
+            healthThreatRetreatSearch = null;
             if (ShouldPreserveGuardCombatClimbTransition())
             {
                 LogCd("guard-combat-climb-retarget-deferred", 2f,
@@ -332,7 +461,17 @@ namespace CompanionsMod
             if (navStartFailedTarget != null && navStartFailedTarget.DistanceTo(target) >= Math.Max(0.5, retarget))
                 ClearStartNodeRetry();
 
-            if (navigating && navTarget != null && navTarget.DistanceTo(target) < retarget) return;
+            if (navigating && navTarget != null && navTarget.DistanceTo(target) < retarget)
+            {
+                // Una aproximación de combate puede conservar el mismo destino, pero
+                // necesitar un margen final menor tras revalidar la línea de golpe.
+                if (combatPrecision)
+                {
+                    navCombatPrecision = true;
+                    navStop = Math.Min(navStop, stopDist);
+                }
+                return;
+            }
 
             // Un destino distinto reemplaza la retirada anterior; repetir la misma orden
             // durante el seguimiento no debe borrar su muestra pendiente.
@@ -364,6 +503,7 @@ namespace CompanionsMod
             navAge = 0; progTimer = 0; noProgress = 0;
             progPos = entity.Pos.XYZ;
             ClearPathState();
+            navCombatPrecision = combatPrecision;
             replans = 0;
             blockedCells.Clear();
             blockedLeapEdges.Clear();
@@ -441,8 +581,11 @@ namespace CompanionsMod
         /// Inicia una ruta ya confirmada por FindPath. Se reutiliza en tareas que
         /// prevalidan un punto de interacción para no calcular A* una segunda vez.
         /// </summary>
-        void GoToWithPreparedPath(Vec3d target, float speed, float stopDist, List<PathStep> preparedPath)
+        void GoToWithPreparedPath(Vec3d target, float speed, float stopDist, List<PathStep> preparedPath,
+            bool combatPrecision = false)
         {
+            guardThreatRetreatSearch = null;
+            healthThreatRetreatSearch = null;
             if (target == null || preparedPath == null) return;
             if (ShouldPreserveGuardCombatClimbTransition())
             {
@@ -452,7 +595,17 @@ namespace CompanionsMod
             }
             if (tai == null || tai.PathTraverser == null) return;
 
-            if (navigating && navTarget != null && navTarget.DistanceTo(target) < 0.45) return;
+            if (navigating && navTarget != null && navTarget.DistanceTo(target) < 0.45)
+            {
+                // Si la misma ruta de combate sigue activa pero necesita una llegada
+                // más precisa, reducir el margen sin reiniciar el A*.
+                if (combatPrecision)
+                {
+                    navCombatPrecision = true;
+                    navStop = Math.Min(navStop, stopDist);
+                }
+                return;
+            }
             ClearCombatRetreatLearningPending();
 
             tai.PathTraverser.Stop();
@@ -468,6 +621,7 @@ namespace CompanionsMod
             noProgress = 0f;
             progPos = entity.Pos.XYZ.Clone();
             ClearPathState();
+            navCombatPrecision = combatPrecision;
             path = preparedPath;
             pathIdx = 0;
             SetNavigationLearningRoute(path);
@@ -611,6 +765,7 @@ namespace CompanionsMod
 
         void CancelNavigationForWaterEscape()
         {
+            CancelStoneCharge();
             waterEscapeRouteActive = false;
             waterRouteKind = WaterRouteKind.None;
             tai?.PathTraverser?.Stop();
@@ -977,15 +1132,24 @@ namespace CompanionsMod
                 Vec3d localCenter = combatNavigationLocalContextKnown
                     ? combatNavigationLocalCenter?.Clone() : null;
                 double localRadius = localCenter != null ? combatNavigationLocalRadius : 0d;
-                bool sameFailureContext = combatPathCache.TryGetValue(targetId,
-                    out CombatPathCacheEntry previousFailure)
-                    && !previousFailure.Safe
+                bool hasPreviousFailure = combatPathCache.TryGetValue(targetId,
+                    out CombatPathCacheEntry previousFailure);
+                bool sameFailureContext = hasPreviousFailure && !previousFailure.Safe
                     && CombatPathContextMatches(previousFailure, guardCenter, localCenter, localRadius);
+                bool preserveRejectedStands = hasPreviousFailure && failedTarget != null
+                    && HasReusableRejectedCombatMeleeStands(previousFailure, failedTarget,
+                        guardCenter, localCenter, localRadius,
+                        sapi?.World?.ElapsedMilliseconds ?? 0L);
                 int failureCount = sameFailureContext
                     ? Math.Max(1, previousFailure.FailureCount + 1) : 1;
                 combatPathCache[targetId] = new CombatPathCacheEntry
                 {
                     Safe = false,
+                    AStarSearchAttempted = false,
+                    AStarSearchComplete = false,
+                    NavigationExecutionFailed = true,
+                    MeleeRangeRecheckPending = failedTarget != null
+                        && IsGroundCombatTargetOutsideMeleeSwitchRange(failedTarget),
                     TargetPosition = failedTarget == null ? null : failedTarget.Pos.XYZ.Clone(),
                     SearchOrigin = entity?.Pos?.XYZ?.Clone(),
                     RadiusConstrained = guardCenter != null,
@@ -999,7 +1163,11 @@ namespace CompanionsMod
                     LocalCenterZ = localCenter?.Z ?? 0d,
                     LocalRadius = localRadius,
                     FailureCount = failureCount,
-                    RetryAtMs = (sapi?.World?.ElapsedMilliseconds ?? 0L) + Math.Min(10000L, 1800L * failureCount)
+                    RetryAtMs = (sapi?.World?.ElapsedMilliseconds ?? 0L) + Math.Min(10000L, 1800L * failureCount),
+                    RejectedMeleeStands = preserveRejectedStands
+                        ? new List<Vec3d>(previousFailure.RejectedMeleeStands) : null,
+                    RejectedMeleeStandsUntilMs = preserveRejectedStands
+                        ? previousFailure.RejectedMeleeStandsUntilMs : 0L
                 };
                 bowFiringStand = null;
                 bowFiringTargetEntityId = 0;
@@ -1046,6 +1214,7 @@ namespace CompanionsMod
             pathIdx = 0;
             navigationLearningRoute = null;
             navigationLearningReported = null;
+            navCombatPrecision = false;
             stepStarted = false;
             stepStuck = false;
             stepJumpTriggered = false;
@@ -1236,7 +1405,9 @@ namespace CompanionsMod
 
             Log("recalculo la ruta (" + why + ")");
             tai.PathTraverser.Stop();
+            bool preserveCombatPrecision = navCombatPrecision;
             ClearPathState();
+            navCombatPrecision = preserveCombatPrecision;
             if (!PlanPath(why)) OnNavFail("sin ruta tras recalcular");
         }
 
@@ -1300,8 +1471,8 @@ namespace CompanionsMod
             // que la física complete la caída y entonces se avanza al siguiente waypoint.
             float stopDistance = descending ? 0.02f
                 : (st.Kind == StepKind.Door || st.Precise || NextPathStepIsLeap() ? 0.06f : 0.25f);
-            if (!descending && IsGuardCombatNavigation() && path != null && pathIdx == path.Count - 1)
-                stopDistance = Math.Min(stopDistance, Math.Max(0.08f, navStop));
+            if (!descending && navCombatPrecision && path != null && pathIdx == path.Count - 1)
+                stopDistance = Math.Min(stopDistance, Math.Max(0.05f, navStop));
             tai.PathTraverser.WalkTowards(st.Target, navSpeed, stopDistance,
                 () => { }, () => { stepStuck = true; });
         }
@@ -1405,9 +1576,14 @@ namespace CompanionsMod
             // un paso normal: en una ruta de un solo paso eso cerraba la navegación
             // desde el lado de entrada sin mover al compañero. Exigir proximidad al
             // centro de la celda para que el WalkTowards anterior llegue a ejecutarse.
-            double lastReach = IsGuardCombatNavigation() ? Math.Min(0.5, navStop) : 0.5;
+            // Las aproximaciones de combate marcadas como precisas deben respetar
+            // el margen final solicitado; antes solo el Guardia aplicaba navStop y
+            // Escolta/defensa cercana podían quedar a medio bloque del punto validado.
+            double lastReach = navCombatPrecision ? Math.Min(0.5, Math.Max(0.05, navStop)) : 0.5;
             double reach = st.Kind == StepKind.Door || NextPathStepIsLeap()
                 ? 0.12 : (st.Precise ? 0.10 : (last ? lastReach : 0.7));
+            if (last && navCombatPrecision && st.Kind != StepKind.Door && !NextPathStepIsLeap())
+                reach = Math.Min(reach, lastReach);
             // No avanzar un waypoint de descenso hasta tocar la superficie inferior:
             // de lo contrario el siguiente tramo puede comenzar mientras el NPC sigue
             // cayendo. En subidas se conserva la tolerancia específica de combate,
@@ -2179,11 +2355,14 @@ namespace CompanionsMod
                 + 0.05 * Math.Abs(y - to.Y);
         }
 
-        bool BeginPlantPathSearch(PlantPathSearchState state, Vec3d from, Vec3d to, double tol)
+        bool BeginIncrementalPathSearch(IncrementalPathSearchState state, Vec3d from, Vec3d to,
+            double tol, double goalHeightTolerance = 1.25d, double learningPenalty = 0.35d,
+            bool respectBlockedCells = false, System.Func<Vec3d, bool> nodeFilter = null,
+            bool requireDifferentStartNodeAsGoal = false, bool snapshotBlockedCells = false)
         {
             if (state == null || from == null || to == null) return false;
             PrepNav();
-            NodeRec start = StartNode(from);
+            NodeRec start = StartNode(from, null, nodeFilter);
             if (start == null)
             {
                 lastPlanNoStart = true;
@@ -2195,7 +2374,15 @@ namespace CompanionsMod
             state.Edges.Clear();
             state.Destination = to.Clone();
             state.Tolerance = tol;
+            state.GoalHeightTolerance = Math.Max(0.1d, Math.Min(1.25d, goalHeightTolerance));
+            state.LearningPenalty = Math.Max(0d, Math.Min(2.5d, learningPenalty));
+            state.RespectBlockedCells = respectBlockedCells;
+            state.NodeFilter = nodeFilter;
+            state.RequireDifferentStartNodeAsGoal = requireDifferentStartNodeAsGoal;
+            state.BlockedCellsSnapshot = snapshotBlockedCells
+                ? new HashSet<(int, int, int)>(blockedCells) : null;
             state.Expanded = 0;
+            state.LastDequeued = 0;
             state.Completed = false;
             state.Learning = new NavigationLearningSearchCache();
             start.G = 0;
@@ -2207,18 +2394,27 @@ namespace CompanionsMod
         }
 
         /// <summary>
-        /// Avanza una búsqueda A* vegetal sin bloquear un tick con todo el recorrido.
+        /// Avanza una búsqueda A* compartida sin bloquear un tick con todo el recorrido.
         /// Devuelve true cuando terminó (con ruta o sin ella), false si debe continuar.
         /// </summary>
-        bool AdvancePlantPathSearch(PlantPathSearchState state, int expansionsPerTick,
+        bool AdvanceIncrementalPathSearch(IncrementalPathSearchState state, int expansionsPerTick,
             int maxTotalExpansions, out List<PathStep> foundPath)
         {
             foundPath = null;
             if (state == null || state.Completed) return true;
+            state.LastDequeued = 0;
             PrepNav();
-            int budget = Math.Max(1, Math.Min(1000, expansionsPerTick));
-            int totalLimit = Math.Max(budget, Math.Min(MaxExpand, maxTotalExpansions));
+            long budgetTick = sapi?.World?.ElapsedMilliseconds ?? 0L;
+            if (incrementalPathBudgetTickMs != budgetTick)
+            {
+                incrementalPathBudgetTickMs = budgetTick;
+                incrementalPathBudgetRemaining = IncrementalPathExpansionsPerTickShared;
+            }
+            int requestedBudget = Math.Max(1, Math.Min(1000, expansionsPerTick));
+            int budget = Math.Min(requestedBudget, Math.Max(0, incrementalPathBudgetRemaining));
+            int totalLimit = Math.Max(1, Math.Min(MaxIncrementalPathExpansions, maxTotalExpansions));
             int dequeuedThisTick = 0;
+            if (budget <= 0) return false;
 
             while (state.Open.Count > 0 && dequeuedThisTick < budget
                 && state.Expanded < totalLimit)
@@ -2231,14 +2427,18 @@ namespace CompanionsMod
 
                 double dx = current.X + 0.5 - state.Destination.X;
                 double dz = current.Z + 0.5 - state.Destination.Z;
-                if (Math.Sqrt(dx * dx + dz * dz) <= state.Tolerance
-                    && Math.Abs(current.Surface - state.Destination.Y) <= 1.25)
+                if ((!state.RequireDifferentStartNodeAsGoal || current.Parent != null)
+                    && Math.Sqrt(dx * dx + dz * dz) <= state.Tolerance
+                    && Math.Abs(current.Surface - state.Destination.Y) <= state.GoalHeightTolerance)
                 {
                     var nodes = new List<NodeRec>();
                     for (NodeRec node = current; node != null; node = node.Parent) nodes.Add(node);
                     nodes.Reverse();
-                    foundPath = BuildSteps(nodes);
+                    foundPath = BuildSteps(nodes, state.NodeFilter);
+                    state.LastDequeued = dequeuedThisTick;
                     state.Completed = true;
+                    incrementalPathBudgetRemaining = Math.Max(0,
+                        incrementalPathBudgetRemaining - dequeuedThisTick);
                     return true;
                 }
 
@@ -2247,8 +2447,13 @@ namespace CompanionsMod
                 foreach (Edge edge in state.Edges)
                 {
                     var key = (edge.X, edge.Y, edge.Z);
+                    Vec3d edgePosition = new Vec3d(edge.X + 0.5, edge.Surface, edge.Z + 0.5);
+                    if (state.NodeFilter != null && !state.NodeFilter(edgePosition)) continue;
+                    HashSet<(int, int, int)> blockedSnapshot = state.BlockedCellsSnapshot;
+                    if (state.RespectBlockedCells
+                        && (blockedSnapshot != null ? blockedSnapshot.Contains(key) : blockedCells.Contains(key))) continue;
                     double learnedPenalty = GetNavigationSearchRiskPenalty(
-                        state.Learning, current, edge, 0.35d);
+                        state.Learning, current, edge, state.LearningPenalty);
                     double baseG = current.G + edge.Cost;
                     double terrainPenalty = TerrainEdgePenalty(current, edge);
                     double g = baseG + learnedPenalty + terrainPenalty;
@@ -2277,6 +2482,9 @@ namespace CompanionsMod
                 }
             }
 
+            state.LastDequeued = dequeuedThisTick;
+            incrementalPathBudgetRemaining = Math.Max(0,
+                incrementalPathBudgetRemaining - dequeuedThisTick);
             if (state.Open.Count == 0 || state.Expanded >= totalLimit)
             {
                 state.Completed = true;

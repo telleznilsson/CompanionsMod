@@ -321,6 +321,11 @@
 			{ code: "spearhit", animation: "spearhit", blendMode: "Add",
 			  elementWeight: { "UpperArmR": 4, "LowerArmR": 4, "UpperArmL": 4, "LowerArmL": 4 },
 			  elementBlendMode: { "UpperArmR": "AddAverage", "LowerArmR": "AddAverage", "UpperArmL": "AddAverage", "LowerArmL": "AddAverage" } },
+			// El Throwable vanilla del jugador solicita "aim" mientras mantiene el uso
+			// y "throw" al liberar. Registrar los nombres originales evita sustituir el
+			// lanzamiento por spearhit (golpe de lanza).
+			{ code: "aim", animation: "aim", blendMode: "Add", animationSpeed: 1 },
+			{ code: "throw", animation: "throw", blendMode: "Add", animationSpeed: 1 },
 			{ code: "eat", animation: "eat", blendMode: "Add", animationSpeed: 1,
 			  elementWeight: { "UpperArmR": 4, "LowerArmR": 4 },
 			  elementBlendMode: { "UpperArmR": "AddAverage", "LowerArmR": "AddAverage" } },
@@ -368,7 +373,7 @@
 			// Así mortallywoundable reduce el golpe para dejar 1.5 HP antes de que
 			// health calcule la vida final y decida si llama a entity.Die().
 			{ code: "mortallywoundable", whenBelowHealth: 1.5, healingRequiredForRescue: 15, remainAliveHours: 2.0 },
-			{ code: "health", currenthealth: 15.0, maxhealth: 15.0 },
+			{ code: "health", currenthealth: 18.0, maxhealth: 18.0 },
 			{ code: "breathe" },
 			{ code: "extraskinnable" },
 			{ code: "seraphinventory" },

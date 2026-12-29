@@ -54,7 +54,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo ==== CompanionsMod 0.12.65 / Companion Appearance Vanilla UI Test6 ====
+echo ==== CompanionsMod 0.12.80 / Guard Combat Stone Throw + Tree Scan Fix6 StoneLaunchForceBoost1 ====
 echo VintageStory: "%VS_DIR%"
 dotnet build "CompanionsMod.csproj" -c Release -p:VSPath="%VS_DIR%"
 if errorlevel 1 (
@@ -64,7 +64,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-set "PACKAGE=companionsmod_0.12.65_CompanionAppearance_VanillaUI_Test6.zip"
+set "PACKAGE=companionsmod_0.12.80_GuardCombat_StoneThrow_TreeScan_Fix6_StoneLaunchForceBoost1.zip"
 set "MODS_CLIENT=%APPDATA%\Vintagestory\Mods"
 set "MODS_DATA=%APPDATA%\VintagestoryData\Mods"
 set "BACKUP=%APPDATA%\VintagestoryData\Mods_Backup\CompanionsMod"
