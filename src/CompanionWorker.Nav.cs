@@ -40,6 +40,13 @@ namespace CompanionsMod
             public BlockPos DoorPos;
         }
 
+        struct WaterColumnSample
+        {
+            public bool Valid;
+            public int TopY, Depth;
+            public double FeetY;
+        }
+
         struct PathStep
         {
             public Vec3d Target;
@@ -73,6 +80,10 @@ namespace CompanionsMod
             public BlockPos Door;
             public bool Ladder;
             public bool SurfaceConnector;
+            // Metadatos de la misma arista para transiciones tierra/agua.
+            // No cambia el ejecutor: solo acompaña el nodo dentro del A* compartido.
+            public bool Water, WaterAscend;
+            public int WaterDepth;
         }
 
         sealed class NodeRec
@@ -140,6 +151,12 @@ namespace CompanionsMod
             public bool RespectBlockedCells;
             public System.Func<Vec3d, bool> NodeFilter;
             public bool RequireDifferentStartNodeAsGoal;
+            // Para una emergencia de salida, cualquier nodo terrestre puede ser meta.
+            // Se usa el mismo A*, su misma cola y su presupuesto global; h=0 es la
+            // heurística admisible para el objetivo múltiple "primera orilla segura".
+            public System.Func<NodeRec, bool> GoalPredicate;
+            public bool UseZeroHeuristic;
+            public bool DestinationIsWater;
             public HashSet<(int, int, int)> BlockedCellsSnapshot;
             public int Expanded;
             // Incluye entradas obsoletas extraídas de Open: también consumen CPU y deben
@@ -247,29 +264,27 @@ namespace CompanionsMod
         long incrementalPathBudgetTickMs = long.MinValue;
         int incrementalPathBudgetRemaining;
         CombatPositionSearchState combatPositionSearch;
-        const int WaterExitSearchRadius = 48;
-        const int WaterExitExpansionsPerTick = 280;
-        const int WaterExitMaxExpanded = 9000;
+        const int WaterTraversalSearchRadius = 48;
         const float WaterExitRetrySeconds = 2.5f;
         const float WaterExitRetryMaxSeconds = 15f;
         const double CompanionBodyHeight = 1.85;
 
         bool waterEscapeRouteActive;
-        bool waterExitSearchActive;
+        bool waterEscapeSearchActive;
+        long waterWaypointValidationAtMs;
+        // Un destino explícitamente acuático es una intención válida incluso después
+        // de completar el último waypoint; no debe convertirse en WaterEscape por estar mojado.
+        bool plannedWaterDestinationActive;
         float waterEscapeRetryTimer;
         float waterAscendPulseCooldown;
-        int waterExitExpanded;
         int waterExitFailureStreak;
         Vec3d waterExitLastFailurePos;
-        NodeRec waterExitStart, waterExitGoal;
-        string waterExitFailureReason;
-        readonly Dictionary<(int, int, int), NodeRec> waterExitNodes =
-            new Dictionary<(int, int, int), NodeRec>(512);
-        readonly PriorityQueue<NodeRec, double> waterExitOpen = new PriorityQueue<NodeRec, double>();
-        // Caché acotada por el vector completo de decisión y contexto del destino.
-        // Evita reutilizar el riesgo de un lago en otra transición ambiental distinta.
-        readonly Dictionary<ulong, double> waterExitLearningPenaltyCache =
-            new Dictionary<ulong, double>();
+        // WaterEscape no mantiene un segundo buscador: esta instancia usa el mismo
+        // Expand(), NodeRec, cola incremental, caché neuronal y presupuesto 250/tick.
+        readonly IncrementalPathSearchState waterEscapePathSearch = new IncrementalPathSearchState();
+        // Pequeña gracia para completar físicamente la salida de una ruta mixta antes
+        // de que los flags vanilla de líquido terminen de actualizarse.
+        long plannedWaterTraversalGraceUntilMs;
         WaterRouteKind waterRouteKind;
 
         public WaterRouteKind CurrentWaterRoute => waterRouteKind;
@@ -277,7 +292,7 @@ namespace CompanionsMod
         // columna de caída está cargada y libre y el destino tiene apoyo sólido.
         static readonly int[] DyOrder = { 0, 1, -1, -2, -3 };
         const double WalkMaxSafeDrop = 3.0;
-        static readonly (int X, int Z)[] WaterExitDirections =
+        static readonly (int X, int Z)[] WaterTraversalDirections =
             { (1, 0), (-1, 0), (0, 1), (0, -1) };
 
         // ---- estado de la ruta ----
@@ -327,6 +342,12 @@ namespace CompanionsMod
         readonly Dictionary<(int, int, int), double> topAtCache = new Dictionary<(int, int, int), double>();
         readonly Dictionary<(int, int, int), TerrainSample> terrainCache = new Dictionary<(int, int, int), TerrainSample>();
         readonly Dictionary<(int, int, int), bool> loadedCellCache = new Dictionary<(int, int, int), bool>();
+        // Cachés de agua válidas durante la preparación/búsqueda del tick. Evitan
+        // consultar repetidamente ambas capas de bloques para cada vecino A*.
+        readonly Dictionary<(int, int, int), Block> liquidCellCache = new Dictionary<(int, int, int), Block>();
+        readonly Dictionary<(int, int, int), bool> safeWaterCellCache = new Dictionary<(int, int, int), bool>();
+        readonly Dictionary<(int, int, int, int), WaterColumnSample> waterColumnCache =
+            new Dictionary<(int, int, int, int), WaterColumnSample>();
         // Caché local, válida solo durante el cálculo A* actual, de caídas profundas
         // cuya superficie de aterrizaje conserva una salida terrestre próxima.
         readonly Dictionary<(int, int, int, int), bool> safeDropExitCache =
@@ -439,6 +460,9 @@ namespace CompanionsMod
             topAtCache.Clear();
             terrainCache.Clear();
             loadedCellCache.Clear();
+            liquidCellCache.Clear();
+            safeWaterCellCache.Clear();
+            waterColumnCache.Clear();
             safeDropExitCache.Clear();
             multiDoorCache.Clear();
         }
@@ -510,6 +534,8 @@ namespace CompanionsMod
 
             if (directMode)
             {
+                plannedWaterDestinationActive = false;
+                plannedWaterTraversalGraceUntilMs = 0L;
                 Action reached = () =>
                 {
                     navigating = false;
@@ -528,6 +554,7 @@ namespace CompanionsMod
 
             if (!PlanPath("inicio"))
             {
+                plannedWaterDestinationActive = false;
                 navigating = false;
                 if (lastPlanNoStart)
                 {
@@ -573,6 +600,7 @@ namespace CompanionsMod
                 }
                 return;
             }
+            UpdatePlannedWaterDestination(target);
             ClearStartNodeRetry();
             StartWalkAnim(speed >= 0.045f ? "sprint" : "walk");
         }
@@ -624,6 +652,7 @@ namespace CompanionsMod
             navCombatPrecision = combatPrecision;
             path = preparedPath;
             pathIdx = 0;
+            UpdatePlannedWaterDestination(target);
             SetNavigationLearningRoute(path);
             replans = 0;
             blockedCells.Clear();
@@ -663,85 +692,126 @@ namespace CompanionsMod
         }
 
         /// <summary>
-        /// La extensión acuática prepara una ruta de salida con el mismo modelo de
-        /// nodos y el mismo ejecutor de A*. La búsqueda es incremental para no gastar
-        /// miles de expansiones en un único tick; los pasos finales los ejecutan
-        /// FollowPath/DoWalkStep como cualquier otra ruta A*.
+        /// WaterEscape es solo una solicitud de emergencia al A* unificado. La búsqueda
+        /// comienza en la columna real del NPC y termina en cualquier nodo terrestre
+        /// validado; comparte Expand(), NodeRec, aprendizaje y el presupuesto global.
+        /// Las travesías acuáticas planificadas por otras tareas nunca llaman este método.
         /// </summary>
         void TickWaterEscapeNavigation(float dt)
         {
-            // Mantener el estado de locomoción acuática desde el primer tick de agua,
-            // igual que el sistema anterior; la animación swim comienza al obtener ruta.
             swimming = true;
             waterEscapeRetryTimer = Math.Max(0f, waterEscapeRetryTimer - Math.Max(0f, dt));
             if (waterEscapeRouteActive && navigating) return;
             if (waterEscapeRetryTimer > 0f) return;
 
-            if (!waterExitSearchActive)
+            if (!waterEscapeSearchActive)
             {
-                if (!waterEscapeRouteActive && navigating)
-                    CancelNavigationForWaterEscape();
-
-                if (!BeginWaterExitSearch(out string beginReason))
+                if (!BeginWaterEscapeSearch(out string beginReason))
                 {
                     waterRouteKind = WaterRouteKind.None;
                     waterEscapeRetryTimer = ScheduleWaterExitRetry();
                     LogCd("astar-water-exit-no-start", 4f,
-                        "A* acuático todavía no encuentra una columna de agua válida para iniciar la salida"
+                        "A* mixto no encuentra una columna de agua segura bajo el acompañante"
                         + "; motivo=" + beginReason + "; pos=" + entity.Pos.XYZ);
                     return;
                 }
             }
 
-            StepWaterExitSearch();
-            if (waterExitSearchActive) return;
+            bool completed = AdvanceIncrementalPathSearch(waterEscapePathSearch,
+                IncrementalPathExpansionsPerTickShared, MaxIncrementalPathExpansions,
+                out List<PathStep> route);
+            if (!completed) return;
 
-            if (waterExitGoal == null)
+            int expanded = waterEscapePathSearch.Expanded;
+            waterEscapeSearchActive = false;
+            if (route == null || route.Count == 0 || !route[route.Count - 1].WaterShoreExit)
             {
-                string reason = string.IsNullOrEmpty(waterExitFailureReason)
-                    ? "sin-orilla-alcanzable" : waterExitFailureReason;
-                waterRouteKind = WaterRouteKind.None;
-                int failedExpanded = waterExitExpanded;
                 ResetWaterExitSearch();
+                waterRouteKind = WaterRouteKind.None;
                 waterEscapeRetryTimer = ScheduleWaterExitRetry();
                 LogCd("astar-water-exit-no-route", 4f,
-                    "A* no encontró todavía una salida acuática alcanzable; conservaré la emergencia y volveré a explorar"
-                    + "; motivo=" + reason + "; expansiones=" + failedExpanded + "; pos=" + entity.Pos.XYZ);
+                    "A* mixto no encontró una orilla segura alcanzable; conservaré la emergencia y reintentaré"
+                    + "; expansiones=" + expanded + "; pos=" + entity.Pos.XYZ);
                 return;
             }
 
-            if (!BuildWaterExitPath(out Vec3d exitTarget, out List<PathStep> route)
-                || route == null || route.Count == 0 || exitTarget == null)
+            PathStep finalStep = route[route.Count - 1];
+            Vec3d shoreTarget = finalStep.Target?.Clone();
+            if (shoreTarget == null)
             {
                 ResetWaterExitSearch();
                 waterEscapeRetryTimer = ScheduleWaterExitRetry();
-                LogCd("astar-water-exit-empty", 3f,
-                    "A* encontró una salida sin pasos ejecutables; comprobaré de nuevo la superficie cercana");
                 return;
             }
 
-            int expanded = waterExitExpanded;
             ResetWaterExitSearch();
             waterAscendPulseCooldown = 0f;
             waterEscapeRouteActive = true;
             swimming = true;
             if (!swimAnimOn) StartWalkAnim("swim");
-            Log("A* acuático encontró salida " + waterRouteKind + "; pasos=" + route.Count
-                + "; expansiones=" + expanded + "; destino=" + exitTarget);
-            GoToWithPreparedPath(exitTarget, 0.04f, 0.35f, route);
+            Log("A* unificado encontró salida de emergencia " + waterRouteKind
+                + "; pasos=" + route.Count + "; expansiones=" + expanded + "; destino=" + shoreTarget);
+            GoToWithPreparedPath(shoreTarget, 0.04f, 0.35f, route);
             if (!navigating)
             {
                 waterEscapeRouteActive = false;
                 waterEscapeRetryTimer = ScheduleWaterExitRetry();
             }
-            // No borrar la racha al crear una ruta: el siguiente intento debe poder
-            // informar al modelo de los intentos de salida fallidos anteriores.
-            // La racha se limpia solo cuando el seguidor confirma la salida completa.
+            // La racha se conserva hasta que el seguidor confirma la salida física.
         }
 
-        // Evita repetir búsquedas completas cada 2,5 s cuando la orilla sigue siendo
-        // inalcanzable. El retraso crece 2,5 -> 5 -> 10 -> 15 s; si el NPC cambia de
-        // columna/altura de forma significativa, se considera una situación nueva.
+        bool BeginWaterEscapeSearch(out string reason)
+        {
+            ResetWaterExitSearch();
+            waterRouteKind = WaterRouteKind.None;
+            PrepNav();
+            if (!TryFindWaterStartNode(entity?.Pos?.XYZ, out NodeRec start))
+            {
+                reason = "sin-columna-de-agua-segura-en-la-posicion-real";
+                return false;
+            }
+
+            IncrementalPathSearchState state = waterEscapePathSearch;
+            state.All.Clear();
+            state.Open.Clear();
+            state.Edges.Clear();
+            state.Destination = entity.Pos.XYZ.Clone();
+            state.Tolerance = 0d;
+            state.GoalHeightTolerance = 1.25d;
+            state.LearningPenalty = 0.75d;
+            state.RespectBlockedCells = false;
+            int waterOriginX = start.X, waterOriginZ = start.Z;
+            state.NodeFilter = point =>
+            {
+                int x = (int)Math.Floor(point.X);
+                int y = (int)Math.Floor(point.Y + 0.001d);
+                int z = (int)Math.Floor(point.Z);
+                // El límite histórico se aplica solo a las celdas de agua de esta
+                // emergencia; la orilla seca alcanzable puede quedar fuera del radio.
+                if (!IsSafeWaterCell(x, y, z)) return true;
+                return Math.Abs(x - waterOriginX) <= WaterTraversalSearchRadius
+                    && Math.Abs(z - waterOriginZ) <= WaterTraversalSearchRadius;
+            };
+            state.RequireDifferentStartNodeAsGoal = true;
+            state.GoalPredicate = node => node != null && !node.Water;
+            state.UseZeroHeuristic = true;
+            state.DestinationIsWater = false;
+            state.BlockedCellsSnapshot = null;
+            state.Expanded = 0;
+            state.LastDequeued = 0;
+            state.Completed = false;
+            state.Learning = new NavigationLearningSearchCache();
+            start.G = 0d;
+            start.F = 0d;
+            state.All[(start.X, start.Y, start.Z)] = start;
+            state.Open.Enqueue(start, start.F);
+            waterEscapeSearchActive = true;
+            reason = "A*-mixto-emergencia-iniciado";
+            return true;
+        }
+
+        // Backoff del escape integrado: evita recalcular una orilla cada pocos ticks
+        // si la geometría no cambió. Se conserva el escalado 2,5 → 5 → 10 → 15 s.
         float ScheduleWaterExitRetry()
         {
             Vec3d current = entity.Pos.XYZ;
@@ -765,7 +835,11 @@ namespace CompanionsMod
 
         void CancelNavigationForWaterEscape()
         {
+            // Una emergencia real sustituye la ruta previa, pero no crea un segundo
+            // motor: la nueva salida se solicita después al A* compartido.
             CancelStoneCharge();
+            plannedWaterDestinationActive = false;
+            plannedWaterTraversalGraceUntilMs = 0L;
             waterEscapeRouteActive = false;
             waterRouteKind = WaterRouteKind.None;
             tai?.PathTraverser?.Stop();
@@ -788,206 +862,124 @@ namespace CompanionsMod
 
         void ResetWaterExitSearch()
         {
-            waterExitSearchActive = false;
-            waterExitOpen.Clear();
-            waterExitNodes.Clear();
-            waterExitStart = null;
-            waterExitGoal = null;
-            waterExitExpanded = 0;
-            waterExitFailureReason = null;
-            waterExitLearningPenaltyCache.Clear();
+            waterEscapeSearchActive = false;
+            waterEscapePathSearch.All.Clear();
+            waterEscapePathSearch.Open.Clear();
+            waterEscapePathSearch.Edges.Clear();
+            waterEscapePathSearch.Completed = false;
+            waterEscapePathSearch.GoalPredicate = null;
+            waterEscapePathSearch.NodeFilter = null;
+            waterEscapePathSearch.UseZeroHeuristic = false;
+            waterEscapePathSearch.DestinationIsWater = false;
+            waterEscapePathSearch.Expanded = 0;
+            waterEscapePathSearch.LastDequeued = 0;
         }
 
-        bool BeginWaterExitSearch(out string reason)
-        {
-            ResetWaterExitSearch();
-            waterRouteKind = WaterRouteKind.None;
-            PrepNav();
-            if (!TryFindWaterStartNode(out NodeRec start))
-            {
-                reason = "sin-superficie-acuática-inicial";
-                return false;
-            }
-
-            waterExitStart = start;
-            start.G = 0d;
-            start.F = 0d; // Coste uniforme: la primera orilla extraída es la más barata alcanzable.
-            waterExitNodes[(start.X, start.Y, start.Z)] = start;
-            waterExitOpen.Enqueue(start, start.F);
-            waterExitSearchActive = true;
-            reason = "búsqueda-iniciada";
-            return true;
-        }
-
-        void StepWaterExitSearch()
-        {
-            if (!waterExitSearchActive) return;
-            // Refrescar las cachés locales por tick: la búsqueda es incremental y el
-            // mundo puede cambiar mientras explora; la ejecución vuelve a validar el paso.
-            PrepNav();
-            int budget = WaterExitExpansionsPerTick;
-            while (budget-- > 0 && waterExitOpen.Count > 0
-                && waterExitExpanded < WaterExitMaxExpanded)
-            {
-                NodeRec current = waterExitOpen.Dequeue();
-                if (current.Closed) continue;
-                current.Closed = true;
-                waterExitExpanded++;
-
-                if (!current.Water)
-                {
-                    waterExitGoal = current;
-                    waterExitSearchActive = false;
-                    return;
-                }
-
-                ExpandWaterExitNode(current);
-            }
-
-            if (waterExitOpen.Count == 0 || waterExitExpanded >= WaterExitMaxExpanded
-                || waterExitNodes.Count >= WaterExitMaxExpanded)
-            {
-                waterExitGoal = FindBestReachedWaterShore();
-                if (waterExitGoal == null)
-                    waterExitFailureReason = waterExitExpanded >= WaterExitMaxExpanded
-                        || waterExitNodes.Count >= WaterExitMaxExpanded
-                        ? "limite-de-expansiones" : "frontera-acuática-agotada";
-                waterExitSearchActive = false;
-            }
-        }
-
-        NodeRec FindBestReachedWaterShore()
-        {
-            NodeRec best = null;
-            foreach (NodeRec node in waterExitNodes.Values)
-            {
-                if (node.Water) continue;
-                if (best == null || node.G < best.G) best = node;
-            }
-            return best;
-        }
-
-        bool BuildWaterExitPath(out Vec3d exitTarget, out List<PathStep> route)
-        {
-            exitTarget = null;
-            route = null;
-            if (waterExitGoal == null || waterExitStart == null) return false;
-
-            var nodes = new List<NodeRec>();
-            for (NodeRec node = waterExitGoal; node != null; node = node.Parent) nodes.Add(node);
-            nodes.Reverse();
-            if (nodes.Count < 2 || !nodes[0].Water || nodes[nodes.Count - 1].Water) return false;
-
-            // El primer paso combina avance horizontal hacia la orilla con el ascenso
-            // necesario desde la columna actual. Nunca ordena saltar verticalmente en
-            // un waypoint inmóvil dentro del mismo bloque de agua.
-            if (nodes.Count > 1 && waterExitStart.WaterAscend)
-                nodes[1].WaterAscend = true;
-            route = BuildSteps(nodes);
-            if (route == null || route.Count == 0) return false;
-
-            NodeRec goal = waterExitGoal;
-            exitTarget = new Vec3d(goal.X + 0.5, goal.Surface, goal.Z + 0.5);
-            bool shallow = false, deep = false;
-            for (int i = 0; i < nodes.Count; i++)
-            {
-                if (!nodes[i].Water) continue;
-                if (nodes[i].WaterDepth <= 1) shallow = true;
-                else deep = true;
-            }
-            waterRouteKind = deep && shallow ? WaterRouteKind.Mixed
-                : deep ? WaterRouteKind.Swim
-                : shallow ? WaterRouteKind.Wade : WaterRouteKind.Exit;
-            return true;
-        }
-
-        void ExpandWaterExitNode(NodeRec from)
-        {
-            // Cuatro vecinos cardinales evitan cortar esquinas entre paredes, rocas y
-            // columnas de agua. A* valida las superficies terrestres con TryStand.
-            for (int d = 0; d < WaterExitDirections.Length; d++)
-            {
-                int x = from.X + WaterExitDirections[d].X;
-                int z = from.Z + WaterExitDirections[d].Z;
-                if (Math.Abs(x - waterExitStart.X) > WaterExitSearchRadius
-                    || Math.Abs(z - waterExitStart.Z) > WaterExitSearchRadius) continue;
-                if (waterExitNodes.Count >= WaterExitMaxExpanded) return;
-
-                NodeRec candidate = null;
-                if (TryGetWaterColumn(x, z, from.Surface, 3,
-                    out int topY, out int depth, out double waterFeetY))
-                {
-                    double vertical = Math.Abs(waterFeetY - from.Surface);
-                    if (vertical > 1.05) continue;
-                    candidate = new NodeRec
-                    {
-                        X = x, Y = topY, Z = z, Surface = waterFeetY,
-                        Water = true, WaterDepth = depth, Kind = StepKind.Walk,
-                        WaterAscend = waterFeetY > from.Surface + 0.45
-                    };
-                    double stepCost = depth <= 1 ? 1.0 : 1.25;
-                    stepCost += vertical * 0.35;
-                    if (from.WaterDepth <= 1 && depth >= 2) stepCost += 0.25;
-                    candidate.G = from.G + stepCost
-                        + GetWaterTransitionSearchPenalty(from, candidate);
-                }
-                else if (TryFindWaterShoreStand(x, z, from.Surface, out double landSurface))
-                {
-                    candidate = new NodeRec
-                    {
-                        X = x, Y = (int)Math.Floor(landSurface + 0.001), Z = z,
-                        Surface = landSurface, Water = false, WaterDepth = 0,
-                        WaterAscend = landSurface > from.Surface + 0.45,
-                        Kind = StepKind.Walk
-                    };
-                    candidate.G = from.G + 1.0 + Math.Abs(landSurface - from.Surface) * 0.45
-                        + GetWaterTransitionSearchPenalty(from, candidate);
-                }
-
-                if (candidate == null) continue;
-                var key = (candidate.X, candidate.Y, candidate.Z);
-                if (waterExitNodes.TryGetValue(key, out NodeRec existing))
-                {
-                    if (existing.Closed || candidate.G >= existing.G) continue;
-                    existing.G = candidate.G;
-                    existing.F = candidate.G;
-                    existing.Parent = from;
-                    existing.Surface = candidate.Surface;
-                    existing.Water = candidate.Water;
-                    existing.WaterDepth = candidate.WaterDepth;
-                    existing.WaterAscend = candidate.WaterAscend;
-                    existing.Kind = candidate.Kind;
-                    waterExitOpen.Enqueue(existing, existing.F);
-                }
-                else
-                {
-                    candidate.Parent = from;
-                    candidate.F = candidate.G;
-                    waterExitNodes[key] = candidate;
-                    waterExitOpen.Enqueue(candidate, candidate.F);
-                }
-            }
-        }
-
-        bool TryFindWaterStartNode(out NodeRec start)
+        bool TryFindWaterStartNode(Vec3d position, out NodeRec start)
         {
             // La ruta debe nacer en la misma columna ocupada por el NPC. Elegir una
-            // columna vecina cercana sin añadir una arista de conexión crea un salto
-            // geométrico entre la posición física y el primer paso de A*.
+            // columna vecina cercana sin arista de conexión crearía un salto geométrico.
             start = null;
-            int x = (int)Math.Floor(entity.Pos.X);
-            int z = (int)Math.Floor(entity.Pos.Z);
-            if (!TryGetWaterColumn(x, z, entity.Pos.Y, 18,
+            if (position == null) return false;
+            int x = (int)Math.Floor(position.X);
+            int z = (int)Math.Floor(position.Z);
+            if (!TryGetWaterColumn(x, z, position.Y, 18,
                 out int topY, out int depth, out double waterFeetY)) return false;
 
             start = new NodeRec
             {
                 X = x, Y = topY, Z = z,
                 Surface = waterFeetY, Water = true, WaterDepth = depth,
-                WaterAscend = waterFeetY > entity.Pos.Y + 0.45,
+                WaterAscend = waterFeetY > position.Y + 0.45,
                 Kind = StepKind.Walk
             };
             return true;
+        }
+
+        bool IsWaterDestination(Vec3d target)
+        {
+            if (target == null) return false;
+            int x = (int)Math.Floor(target.X);
+            int y = (int)Math.Floor(target.Y + 0.001d);
+            int z = (int)Math.Floor(target.Z);
+            // Si la posición de destino está realmente dentro de una celda de agua
+            // reconocida, tiene prioridad la semántica acuática.
+            if (IsSafeWaterCell(x, y, z)) return true;
+
+            // No confundir un puente, muelle o plataforma sobre el agua con un objetivo
+            // acuático. Si el mismo punto tiene apoyo terrestre válido a la altura del
+            // destino, el NPC debe llegar a esa superficie firme.
+            TerrainSample landTarget = InspectTerrain(x, y, z);
+            if (landTarget.Standable && landTarget.Supported && !landTarget.Liquid
+                && Math.Abs(landTarget.Surface - target.Y) <= 1.25d)
+                return false;
+
+            // Los objetivos de entidades nadando suelen estar a la altura de la
+            // superficie, en la celda de aire inmediatamente sobre el fluido. Solo
+            // tratarlos como acuáticos cuando no existe apoyo terrestre en ese punto.
+            return TryGetWaterColumn(x, z, target.Y, 3,
+                out _, out _, out double waterFeetY)
+                && Math.Abs(waterFeetY - target.Y) <= 1.15d;
+        }
+
+        void UpdatePlannedWaterDestination(Vec3d target)
+        {
+            plannedWaterDestinationActive = false;
+            if (target == null || waterEscapeActive) return;
+            PrepNav();
+            plannedWaterDestinationActive = IsWaterDestination(target);
+        }
+
+        bool HasPlannedWaterTraversal()
+        {
+            if (navigating && !directMode && path != null)
+            {
+                for (int i = Math.Max(0, pathIdx); i < path.Count; i++)
+                    if (path[i].WaterTransition || path[i].Water) return true;
+                // El último waypoint de salida puede ya estar bajo el NPC mientras los
+                // flags Swimming/FeetInLiquid se actualizan en el tick siguiente.
+                if (pathIdx > 0 && pathIdx - 1 < path.Count
+                    && path[pathIdx - 1].WaterTransition
+                    && (entity.Swimming || entity.FeetInLiquid)) return true;
+            }
+
+            long now = sapi?.World?.ElapsedMilliseconds ?? 0L;
+            if (now <= plannedWaterTraversalGraceUntilMs
+                && (entity.Swimming || entity.FeetInLiquid)) return true;
+
+            // Si la orden terminó deliberadamente en agua, mantener su intención
+            // mientras el cuerpo siga dentro de una columna acuática reconocida.
+            // Un líquido distinto/dañino no queda protegido por esta excepción.
+            if (plannedWaterDestinationActive && (entity.Swimming || entity.FeetInLiquid))
+            {
+                PrepNav();
+                if (TryGetWaterColumn((int)Math.Floor(entity.Pos.X),
+                    (int)Math.Floor(entity.Pos.Z), entity.Pos.Y, 3,
+                    out _, out _, out _)) return true;
+                plannedWaterDestinationActive = false;
+            }
+            return false;
+        }
+
+        void UpdateWaterRouteKind(List<PathStep> steps)
+        {
+            bool shallow = false, deep = false, transition = false;
+            if (steps != null)
+            {
+                for (int i = 0; i < steps.Count; i++)
+                {
+                    PathStep step = steps[i];
+                    if (!step.WaterTransition && !step.Water) continue;
+                    transition = true;
+                    if (!step.Water) continue;
+                    if (step.WaterDepth <= 1) shallow = true;
+                    else deep = true;
+                }
+            }
+            waterRouteKind = !transition ? WaterRouteKind.None
+                : shallow && deep ? WaterRouteKind.Mixed
+                : deep ? WaterRouteKind.Swim
+                : shallow ? WaterRouteKind.Wade : WaterRouteKind.Exit;
         }
 
         bool TryFindWaterShoreStand(int x, int z, double referenceSurface, out double surface)
@@ -999,13 +991,112 @@ namespace CompanionsMod
             {
                 int y = baseY + oy;
                 if (!TryStand(x, y, z, out double candidateSurface, out BlockPos door, out bool ladder)
-                    || door != null || ladder) continue;
+                    || door != null || ladder
+                    || !IsDryBodyVolumeClearAt(x + 0.5d, candidateSurface, z + 0.5d)) continue;
                 double vertical = Math.Abs(candidateSurface - referenceSurface);
                 if (vertical > 1.15 || vertical >= best) continue;
                 best = vertical;
                 surface = candidateSurface;
             }
             return best < double.MaxValue;
+        }
+
+        bool IsDryBodyVolumeClearAt(double centerX, double feetY, double centerZ)
+        {
+            Cuboidf body = entity?.OriginCollisionBox;
+            double bodyX1 = body != null ? body.X1 : -0.30d;
+            double bodyX2 = body != null ? body.X2 : 0.30d;
+            double bodyY1 = body != null ? body.Y1 : 0d;
+            double bodyY2 = body != null ? body.Y2 : CompanionBodyHeight;
+            double bodyZ1 = body != null ? body.Z1 : -0.30d;
+            double bodyZ2 = body != null ? body.Z2 : 0.30d;
+            if (bodyX2 <= bodyX1 || bodyY2 <= bodyY1 || bodyZ2 <= bodyZ1) return false;
+
+            int minX = (int)Math.Floor(centerX + bodyX1 + 0.001d);
+            int maxX = (int)Math.Floor(centerX + bodyX2 - 0.001d);
+            int minZ = (int)Math.Floor(centerZ + bodyZ1 + 0.001d);
+            int maxZ = (int)Math.Floor(centerZ + bodyZ2 - 0.001d);
+            int minY = (int)Math.Floor(feetY + bodyY1 + 0.001d);
+            int maxY = (int)Math.Floor(feetY + bodyY2 - 0.001d);
+            for (int bx = minX; bx <= maxX; bx++)
+            for (int bz = minZ; bz <= maxZ; bz++)
+            for (int by = minY; by <= maxY; by++)
+            {
+                if (!IsCellLoaded(bx, by, bz) || GetLiquidBlockAt(bx, by, bz) != null)
+                    return false;
+                Block solid = Bk(bx, by, bz);
+                if (solid != null && solid.Id != 0 && !solid.IsLiquid())
+                {
+                    BlockPos door = null;
+                    if (!BodyFree(solid, bx, by, bz, ref door) || door != null)
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        Block GetLiquidBlockAt(int x, int y, int z)
+        {
+            var key = (x, y, z);
+            if (liquidCellCache.TryGetValue(key, out Block cached)) return cached;
+            if (!IsCellLoaded(x, y, z))
+            {
+                liquidCellCache[key] = null;
+                return null;
+            }
+            Block solid = Bk(x, y, z);
+            if (solid != null && solid.Id != 0 && solid.IsLiquid())
+            {
+                liquidCellCache[key] = solid;
+                return solid;
+            }
+
+            // En Vintage Story muchos líquidos residen en BlockLayersAccess.Fluid y
+            // el bloque sólido de la misma celda devuelve aire. Consultar ambas capas
+            // evita que el A* confunda una celda de agua real con una celda vacía.
+            tmp.Set(x, y, z);
+            tmp.dimension = navDimension;
+            Block fluid = navBa?.GetBlock(tmp, BlockLayersAccess.Fluid);
+            Block result = fluid != null && fluid.Id != 0 && fluid.IsLiquid() ? fluid : null;
+            liquidCellCache[key] = result;
+            return result;
+        }
+
+        bool IsRecognizedWater(Block block)
+        {
+            if (block == null || !block.IsLiquid()) return false;
+            string path = (block.Code?.Path ?? string.Empty).ToLowerInvariant();
+            string liquidCode = (block.LiquidCode ?? string.Empty).ToLowerInvariant();
+            if (path.Contains("lava") || liquidCode.Contains("lava")) return false;
+            // Igual que World Awareness: permitir agua dulce/salada identificable;
+            // otros líquidos o códigos desconocidos se mantienen fuera del grafo.
+            return path.Contains("water") || path.Contains("seawater")
+                || path.Contains("saltwater") || liquidCode == "water"
+                || liquidCode.Contains("salt");
+        }
+
+        bool IsSafeWaterCell(int x, int y, int z)
+        {
+            var key = (x, y, z);
+            if (safeWaterCellCache.TryGetValue(key, out bool cached)) return cached;
+            Block liquid = GetLiquidBlockAt(x, y, z);
+            if (!IsRecognizedWater(liquid))
+            {
+                safeWaterCellCache[key] = false;
+                return false;
+            }
+            Block solid = Bk(x, y, z);
+            if (solid != null && solid.Id != 0 && !solid.IsLiquid())
+            {
+                BlockPos door = null;
+                if (!BodyFree(solid, x, y, z, ref door) || door != null)
+                {
+                    safeWaterCellCache[key] = false;
+                    return false;
+                }
+            }
+            safeWaterCellCache[key] = true;
+            return true;
         }
 
         bool TryGetWaterColumn(int x, int z, double referenceSurface, int verticalSearch,
@@ -1016,23 +1107,40 @@ namespace CompanionsMod
             feetY = 0d;
             int centerY = (int)Math.Floor(referenceSurface);
             int range = Math.Max(2, verticalSearch);
+            var cacheKey = (x, z, (int)Math.Round(referenceSurface * 4d), range);
+            if (waterColumnCache.TryGetValue(cacheKey, out WaterColumnSample cachedColumn))
+            {
+                topY = cachedColumn.TopY;
+                depth = cachedColumn.Depth;
+                feetY = cachedColumn.FeetY;
+                return cachedColumn.Valid;
+            }
             double best = double.MaxValue;
             // Buscar por encima y por debajo: el NPC puede estar sumergido varios
-            // bloques bajo la lámina superior, no solamente a su misma altura.
+            // bloques bajo la lámina superior. Solo cuentan columnas de agua conocida.
             for (int y = centerY + range; y >= centerY - range; y--)
             {
                 if (!IsCellLoaded(x, y, z) || !IsCellLoaded(x, y + 1, z)) continue;
-                if (KindAt(Bk(x, y, z), x, y, z) != BKind.Liquid
-                    || KindAt(Bk(x, y + 1, z), x, y + 1, z) == BKind.Liquid) continue;
+                if (!IsSafeWaterCell(x, y, z) || GetLiquidBlockAt(x, y + 1, z) != null) continue;
 
                 int columnDepth = 0;
                 for (int down = 0; down < 16 && y - down > 0; down++)
                 {
-                    if (!IsCellLoaded(x, y - down, z)
-                        || KindAt(Bk(x, y - down, z), x, y - down, z) != BKind.Liquid) break;
+                    if (!IsSafeWaterCell(x, y - down, z)) break;
                     columnDepth++;
                 }
                 if (columnDepth <= 0) continue;
+                // Una columna de un solo bloque se trata como vadeo, no como
+                // natación suspendida. Exigir un lecho sólido real evita que una
+                // lámina superficial sobre un hueco se convierta en un apoyo falso.
+                if (columnDepth == 1)
+                {
+                    int bedY = y - 1;
+                    if (!IsCellLoaded(x, bedY, z) || GetLiquidBlockAt(x, bedY, z) != null)
+                        continue;
+                    Block bed = Bk(x, bedY, z);
+                    if (TopAt(bed, x, bedY, z) <= 0.2d) continue;
+                }
                 double candidateFeet = y + 0.05;
                 if (!WaterBodyClearAt(x, candidateFeet, z)) continue;
                 double score = Math.Abs(candidateFeet - referenceSurface);
@@ -1042,20 +1150,74 @@ namespace CompanionsMod
                 depth = columnDepth;
                 feetY = candidateFeet;
             }
-            return best < double.MaxValue;
+            bool valid = best < double.MaxValue;
+            waterColumnCache[cacheKey] = new WaterColumnSample
+            {
+                Valid = valid, TopY = topY, Depth = depth, FeetY = feetY
+            };
+            return valid;
+        }
+
+        bool IsWaterEscapeOnSafeShore()
+        {
+            if (entity?.Pos == null) return false;
+            PrepNav();
+            Vec3d position = entity.Pos.XYZ;
+            int x = (int)Math.Floor(position.X);
+            int y = (int)Math.Floor(position.Y + 0.001d);
+            int z = (int)Math.Floor(position.Z);
+            if (!TryStand(x, y, z, out double surface,
+                out BlockPos door, out bool ladder)
+                || door != null || ladder || Math.Abs(surface - position.Y) > 0.45d)
+                return false;
+
+            // Los flags de nado no bastan: comprobar el AABB completo en ambas capas.
+            // No liberar WaterEscape si el cuerpo todavía intersecta agua u otro líquido.
+            return IsDryBodyVolumeClearAt(position.X, position.Y, position.Z);
         }
 
         bool WaterBodyClearAt(int x, double feetY, int z)
         {
-            int first = (int)Math.Floor(feetY + 0.001);
-            int last = (int)Math.Floor(feetY + CompanionBodyHeight - 0.001);
-            for (int y = first; y <= last; y++)
+            // Comprobar el volumen corporal real, no solo la columna central. Las
+            // paredes de una zanja/canal estrecho y las piezas parciales de la orilla
+            // deben bloquear una celda de nado si intersectan hombros/cabeza.
+            Cuboidf body = entity?.OriginCollisionBox;
+            double bodyX1 = body != null ? body.X1 : -0.30d;
+            double bodyX2 = body != null ? body.X2 : 0.30d;
+            double bodyY1 = body != null ? body.Y1 : 0d;
+            double bodyY2 = body != null ? body.Y2 : CompanionBodyHeight;
+            double bodyZ1 = body != null ? body.Z1 : -0.30d;
+            double bodyZ2 = body != null ? body.Z2 : 0.30d;
+            if (bodyX2 <= bodyX1 || bodyY2 <= bodyY1 || bodyZ2 <= bodyZ1)
             {
-                if (!IsCellLoaded(x, y, z)) return false;
-                Block block = Bk(x, y, z);
-                if (KindAt(block, x, y, z) == BKind.Liquid) continue;
-                BlockPos door = null;
-                if (!BodyFree(block, x, y, z, ref door) || door != null) return false;
+                bodyX1 = -0.30d; bodyX2 = 0.30d;
+                bodyY1 = 0d; bodyY2 = CompanionBodyHeight;
+                bodyZ1 = -0.30d; bodyZ2 = 0.30d;
+            }
+
+            double centerX = x + 0.5d;
+            double centerZ = z + 0.5d;
+            int minX = (int)Math.Floor(centerX + bodyX1 + 0.001d);
+            int maxX = (int)Math.Floor(centerX + bodyX2 - 0.001d);
+            int minZ = (int)Math.Floor(centerZ + bodyZ1 + 0.001d);
+            int maxZ = (int)Math.Floor(centerZ + bodyZ2 - 0.001d);
+            int firstY = (int)Math.Floor(feetY + bodyY1 + 0.001d);
+            int lastY = (int)Math.Floor(feetY + bodyY2 - 0.001d);
+
+            for (int bx = minX; bx <= maxX; bx++)
+            for (int bz = minZ; bz <= maxZ; bz++)
+            for (int by = firstY; by <= lastY; by++)
+            {
+                if (!IsCellLoaded(bx, by, bz)) return false;
+                Block solid = Bk(bx, by, bz);
+                Block liquid = GetLiquidBlockAt(bx, by, bz);
+                if (liquid != null && !IsRecognizedWater(liquid)) return false;
+                if (solid != null && solid.Id != 0 && !solid.IsLiquid())
+                {
+                    BlockPos blockedDoor = null;
+                    if (!BodyFree(solid, bx, by, bz, ref blockedDoor) || blockedDoor != null)
+                        return false;
+                }
             }
             return true;
         }
@@ -1096,7 +1258,7 @@ namespace CompanionsMod
                         ? DecisionLearningOutcome.ExecutionFailure
                         : DecisionLearningOutcome.PathUnavailable);
                 LogCd("astar-water-exit-step-failed", 2f,
-                    "A* acuático no pudo ejecutar el paso; conservaré WaterEscape y recalcularé desde la posición física"
+                    "A* mixto no pudo ejecutar el paso de emergencia; conservaré WaterEscape y recalcularé desde la posición física"
                     + "; causa=" + why + "; pos=" + entity.Pos.XYZ);
                 waterEscapeRouteActive = false;
                 waterEscapeRetryTimer = ScheduleWaterExitRetry();
@@ -1114,6 +1276,9 @@ namespace CompanionsMod
                 if (jumpTimer > 0f) { jumpTimer = 0f; SetJump(false); }
                 return;
             }
+            plannedWaterDestinationActive = false;
+            plannedWaterTraversalGraceUntilMs = 0L;
+            waterWaypointValidationAtMs = 0L;
             ReportNavigationLearningFailure(pathIdx);
             RecordCombatRetreatLearningOutcome(IsDecisionLearningPathContextLoaded(pathIdx)
                 ? DecisionLearningOutcome.ExecutionFailure : DecisionLearningOutcome.PathUnavailable);
@@ -1216,6 +1381,7 @@ namespace CompanionsMod
             navigationLearningReported = null;
             navCombatPrecision = false;
             stepStarted = false;
+            waterWaypointValidationAtMs = 0L;
             stepStuck = false;
             stepJumpTriggered = false;
             stepWalkJumpRetried = false;
@@ -1284,6 +1450,14 @@ namespace CompanionsMod
                 }
                 LogCd("astar-water-exit-path-complete", 2f,
                     "A* alcanzó la orilla planificada; verifico que el cuerpo quede realmente fuera del agua");
+            }
+            if (!waterEscapeRouteActive && path != null)
+            {
+                bool completedWaterPath = false;
+                for (int i = 0; i < path.Count; i++)
+                    if (path[i].WaterTransition || path[i].Water) { completedWaterPath = true; break; }
+                if (completedWaterPath)
+                    plannedWaterTraversalGraceUntilMs = (sapi?.World?.ElapsedMilliseconds ?? 0L) + 1200L;
             }
             navigating = false;
             ClearStartNodeRetry();
@@ -1396,8 +1570,12 @@ namespace CompanionsMod
             // esa plataforma puede seguir siendo accesible caminando o por otra ruta.
             if (path != null && pathIdx < path.Count)
                 ReportNavigationLearningFailure(pathIdx, failedOutcome);
-            if (blockFailedStep && path != null && pathIdx < path.Count)
+            if (blockFailedStep && path != null && pathIdx < path.Count
+                && !path[pathIdx].WaterTransition)
             {
+                // Un fallo de transición acuática no debe contaminar blockedCells:
+                // esa caché representa celdas terrestres temporalmente inaccesibles.
+                // El siguiente A* vuelve a comprobar en vivo agua, profundidad y cuerpo.
                 Vec3d t = path[pathIdx].Target;
                 blockedCells.Add(((int)Math.Floor(t.X), (int)Math.Floor(t.Y + 0.01), (int)Math.Floor(t.Z)));
             }
@@ -1477,6 +1655,46 @@ namespace CompanionsMod
                 () => { }, () => { stepStuck = true; });
         }
 
+        bool ValidateWaterPathStep(ref PathStep step, out string reason)
+        {
+            reason = null;
+            if (!step.WaterTransition) return true;
+            PrepNav();
+            int x = (int)Math.Floor(step.Target.X);
+            int z = (int)Math.Floor(step.Target.Z);
+            if (step.Water)
+            {
+                if (!TryGetWaterColumn(x, z, step.Target.Y, 3,
+                    out _, out int liveDepth, out double liveSurface)
+                    || Math.Abs(liveSurface - step.Target.Y) > 0.35d
+                    || !WaterBodyClearAt(x, liveSurface, z))
+                {
+                    reason = "la columna acuática dejó de ser segura o cambió de superficie";
+                    return false;
+                }
+                if (liveDepth != step.WaterDepth)
+                {
+                    reason = "cambió la profundidad de la columna acuática (" + step.WaterDepth
+                        + "→" + liveDepth + ")";
+                    return false;
+                }
+                return true;
+            }
+
+            if (step.WaterShoreExit)
+            {
+                int y = (int)Math.Floor(step.Target.Y + 0.001d);
+                if (!TryStand(x, y, z, out double liveSurface,
+                    out BlockPos door, out bool ladder)
+                    || door != null || ladder || Math.Abs(liveSurface - step.Target.Y) > 0.30d)
+                {
+                    reason = "la plataforma de salida ya no es suelo firme y despejado";
+                    return false;
+                }
+            }
+            return true;
+        }
+
         void DoWalkStep(PathStep st, float dt)
         {
             Vec3d p = entity.Pos.XYZ;
@@ -1484,36 +1702,52 @@ namespace CompanionsMod
             // cambio vertical observado por la ruta puede activar los pulsos de Jump.
             bool waterAscentStep = st.WaterAscend;
 
+            long nowMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
+            if (st.WaterTransition && (!stepStarted || waterWaypointValidationAtMs == 0L
+                || nowMs - waterWaypointValidationAtMs >= 500L))
+            {
+                if (!ValidateWaterPathStep(ref st, out string waterStepReason))
+                {
+                    LogCd("astar-water-waypoint-invalid", 2f,
+                        "A* mixto replanifica desde la posición física: " + waterStepReason
+                        + "; paso=" + pathIdx + "; destino=" + st.Target);
+                    Replan(waterStepReason, failedOutcome: DecisionLearningOutcome.WorldBlocked);
+                    return;
+                }
+                waterWaypointValidationAtMs = nowMs;
+                if (path != null && pathIdx >= 0 && pathIdx < path.Count) path[pathIdx] = st;
+            }
+
             if (!stepStarted)
             {
+                waterWaypointValidationAtMs = st.WaterTransition ? nowMs : 0L;
                 stepStarted = true;
                 stepStuck = false;
                 stepJumpTriggered = false;
                 stepWalkJumpRetried = false;
                 stepNoProgress = 0;
                 stepProg = 0;
-                stepProgDistance = waterEscapeRouteActive
+                bool aquaticWaypoint = st.WaterTransition || st.Water;
+                stepProgDistance = aquaticWaypoint
                     ? Math.Sqrt(Math.Pow(st.Target.X - p.X, 2) + Math.Pow(st.Target.Z - p.Z, 2))
                     : GuardNavStepDistance(st);
                 stepProgPos = p;
-                if (st.Water)
+                bool physicallyWet = entity.Swimming || entity.FeetInLiquid;
+                bool wantsSwim = entity.Swimming || (physicallyWet
+                    && ((st.Water && st.WaterDepth >= 2) || st.WaterShoreExit || waterEscapeActive));
+                if (wantsSwim)
                 {
                     swimming = true;
                     if (!swimAnimOn) StartWalkAnim("swim");
                 }
-                else if (waterEscapeActive && swimming)
+                else
                 {
-                    // Conservar la animación acuática durante el paso de transición:
-                    // el waypoint ya puede estar en tierra mientras el cuerpo sigue mojado.
-                    if (!entity.Swimming && !entity.FeetInLiquid)
-                    {
-                        swimming = false;
-                        if (swimAnimOn) { swimAnimOn = false; StopAnim("swim"); }
-                        StartWalkAnim(navSpeed >= 0.045f ? "sprint" : "walk");
-                    }
-                    else if (!swimAnimOn) StartWalkAnim("swim");
+                    // Agua de profundidad 1 es vadeo: caminar sin forzar nado. Si el
+                    // waypoint entra en agua profunda, la animación comienza al tocarla.
+                    swimming = false;
+                    if (swimAnimOn) { swimAnimOn = false; StopAnim("swim"); }
+                    StartWalkAnim(navSpeed >= 0.045f ? "sprint" : "walk");
                 }
-                else StartWalkAnim(navSpeed >= 0.045f ? "sprint" : "walk");
 
                 if (st.Kind == StepKind.Door && st.Door != null)
                 {
@@ -1533,7 +1767,24 @@ namespace CompanionsMod
                 else IssueWalk(st);
             }
 
-            if (waterEscapeRouteActive && waterAscentStep)
+            if (st.WaterTransition)
+            {
+                bool physicallyWetNow = entity.Swimming || entity.FeetInLiquid;
+                bool wantsSwimNow = entity.Swimming || (physicallyWetNow
+                    && ((st.Water && st.WaterDepth >= 2) || st.WaterShoreExit || waterEscapeActive));
+                if (wantsSwimNow)
+                {
+                    swimming = true;
+                    if (!swimAnimOn) StartWalkAnim("swim");
+                }
+                else if (!entity.Swimming)
+                {
+                    swimming = false;
+                    if (swimAnimOn) { swimAnimOn = false; StopAnim("swim"); }
+                }
+            }
+
+            if (st.WaterTransition && waterAscentStep)
             {
                 waterAscendPulseCooldown = Math.Max(0f, waterAscendPulseCooldown - Math.Max(0f, dt));
                 if (st.Target.Y > entity.Pos.Y + 0.50
@@ -1590,7 +1841,7 @@ namespace CompanionsMod
             // exploración y navegación normal.
             double stepHeightTolerance = st.Target.Y < p.Y - 0.3
                 ? 0.35 // no avanzar al siguiente waypoint hasta aterrizar en la superficie inferior
-                : (waterEscapeRouteActive && (!st.Water || (waterAscentStep && st.Target.Y > p.Y + 0.35))
+                : (st.WaterTransition && (!st.Water || (waterAscentStep && st.Target.Y > p.Y + 0.35))
                     ? 0.35
                     : (fighting ? 0.5 : (IsGuardExplorationNavigation() ? 0.85 : 1.6)));
             if (d <= reach && Math.Abs(st.Target.Y - p.Y) <= stepHeightTolerance)
@@ -1600,6 +1851,7 @@ namespace CompanionsMod
                 ReportNavigationLearningStepSuccess(pathIdx);
                 pathIdx++;
                 stepStarted = false;
+                waterWaypointValidationAtMs = 0L;
                 stepJumpTriggered = false;
                 stepWalkJumpRetried = false;
                 if (pathIdx >= path.Count) FinishNav();
@@ -1635,7 +1887,7 @@ namespace CompanionsMod
             if (stepProg >= 0.8f)
             {
                 bool guardCombatTracking = IsGuardCombatNavigation();
-                bool waterRouteTracking = waterEscapeRouteActive;
+                bool waterRouteTracking = st.WaterTransition || st.Water;
                 bool physicallyStationary = stepProgPos != null && (waterRouteTracking
                     ? HorizontalDistanceSquared(p, stepProgPos) < (0.12d * 0.12d)
                     : p.DistanceTo(stepProgPos) < 0.12d);
@@ -1676,7 +1928,7 @@ namespace CompanionsMod
                 stepProgPos = p;
                 stepProg = 0;
                 if (physicallyStationary && stepNoProgress >= 0.8f
-                    && !waterEscapeRouteActive && !st.Water
+                    && !waterRouteTracking
                     && st.Kind == StepKind.Walk && !stepWalkJumpRetried)
                 {
                     // Un solo impulso de recuperación por waypoint plano. Si no funciona,
@@ -2343,16 +2595,36 @@ namespace CompanionsMod
         // =====================================================================
         // A*
         // =====================================================================
+        bool IsAStarGoalNode(NodeRec node, Vec3d destination, double horizontalTolerance,
+            double heightTolerance, bool destinationWater)
+        {
+            if (node == null || destination == null) return false;
+            double dx = node.X + 0.5d - destination.X;
+            double dz = node.Z + 0.5d - destination.Z;
+            if (Math.Sqrt(dx * dx + dz * dz) > horizontalTolerance) return false;
+            int destinationX = (int)Math.Floor(destination.X);
+            int destinationZ = (int)Math.Floor(destination.Z);
+            if (node.Water)
+            {
+                // Un destino acuático puede estar sumergido por debajo de la superficie;
+                // basta con llegar a esa columna segura. No aceptar una orilla como meta.
+                return destinationWater && destinationX == node.X && destinationZ == node.Z;
+            }
+            if (destinationWater) return false;
+            return Math.Abs(node.Surface - destination.Y) <= heightTolerance;
+        }
+
         const double LeapTravelCostFactor = 0.90;
 
-        static double Heur(int x, int y, int z, Vec3d to)
+        static double Heur(int x, int y, int z, Vec3d to, bool destinationWater = false)
         {
             double dx = x + 0.5 - to.X, dz = z + 0.5 - to.Z;
             // A* admite aristas Leap con un coste horizontal mínimo del 90 % de
             // su recorrido físico. Escalar la heurística por el mismo factor la
-            // mantiene admisible sin penalizar el salto frente a rodeos innecesarios.
+            // mantiene admisible. Para un destino sumergido la llegada es por columna,
+            // no por altura exacta, por lo que se omite el término vertical.
             return LeapTravelCostFactor * Math.Sqrt(dx * dx + dz * dz)
-                + 0.05 * Math.Abs(y - to.Y);
+                + (destinationWater ? 0d : 0.05 * Math.Abs(y - to.Y));
         }
 
         bool BeginIncrementalPathSearch(IncrementalPathSearchState state, Vec3d from, Vec3d to,
@@ -2373,12 +2645,15 @@ namespace CompanionsMod
             state.Open.Clear();
             state.Edges.Clear();
             state.Destination = to.Clone();
+            state.DestinationIsWater = IsWaterDestination(to);
             state.Tolerance = tol;
             state.GoalHeightTolerance = Math.Max(0.1d, Math.Min(1.25d, goalHeightTolerance));
             state.LearningPenalty = Math.Max(0d, Math.Min(2.5d, learningPenalty));
             state.RespectBlockedCells = respectBlockedCells;
             state.NodeFilter = nodeFilter;
             state.RequireDifferentStartNodeAsGoal = requireDifferentStartNodeAsGoal;
+            state.GoalPredicate = null;
+            state.UseZeroHeuristic = false;
             state.BlockedCellsSnapshot = snapshotBlockedCells
                 ? new HashSet<(int, int, int)>(blockedCells) : null;
             state.Expanded = 0;
@@ -2386,7 +2661,7 @@ namespace CompanionsMod
             state.Completed = false;
             state.Learning = new NavigationLearningSearchCache();
             start.G = 0;
-            start.F = Heur(start.X, start.Y, start.Z, to);
+            start.F = Heur(start.X, start.Y, start.Z, to, state.DestinationIsWater);
             state.All[(start.X, start.Y, start.Z)] = start;
             state.Open.Enqueue(start, start.F);
             lastPlanNoStart = false;
@@ -2427,9 +2702,10 @@ namespace CompanionsMod
 
                 double dx = current.X + 0.5 - state.Destination.X;
                 double dz = current.Z + 0.5 - state.Destination.Z;
-                if ((!state.RequireDifferentStartNodeAsGoal || current.Parent != null)
-                    && Math.Sqrt(dx * dx + dz * dz) <= state.Tolerance
-                    && Math.Abs(current.Surface - state.Destination.Y) <= state.GoalHeightTolerance)
+                bool reachedGoal = state.GoalPredicate != null
+                    ? state.GoalPredicate(current)
+                    : IsAStarGoalNode(current, state.Destination, state.Tolerance, state.GoalHeightTolerance, state.DestinationIsWater);
+                if ((!state.RequireDifferentStartNodeAsGoal || current.Parent != null) && reachedGoal)
                 {
                     var nodes = new List<NodeRec>();
                     for (NodeRec node = current; node != null; node = node.Parent) nodes.Add(node);
@@ -2452,10 +2728,14 @@ namespace CompanionsMod
                     HashSet<(int, int, int)> blockedSnapshot = state.BlockedCellsSnapshot;
                     if (state.RespectBlockedCells
                         && (blockedSnapshot != null ? blockedSnapshot.Contains(key) : blockedCells.Contains(key))) continue;
-                    double learnedPenalty = GetNavigationSearchRiskPenalty(
-                        state.Learning, current, edge, state.LearningPenalty);
+                    bool waterTransition = current.Water || edge.Water;
+                    double learnedPenalty = waterTransition
+                        ? GetWaterTransitionSearchPenalty(state.Learning, current, edge, 0.75d)
+                        : GetNavigationSearchRiskPenalty(state.Learning, current, edge, state.LearningPenalty);
                     double baseG = current.G + edge.Cost;
-                    double terrainPenalty = TerrainEdgePenalty(current, edge);
+                    // Las aristas acuáticas llevan su coste físico/riesgo propio y la
+                    // predicción WaterTransition; no sumar otra vez el riesgo líquido terrestre.
+                    double terrainPenalty = waterTransition ? 0d : TerrainEdgePenalty(current, edge);
                     double g = baseG + learnedPenalty + terrainPenalty;
                     if (state.All.TryGetValue(key, out NodeRec next))
                     {
@@ -2471,13 +2751,17 @@ namespace CompanionsMod
                         state.All[key] = next;
                     }
                     next.G = g;
-                    next.F = g + Heur(edge.X, edge.Y, edge.Z, state.Destination);
+                    next.F = g + (state.UseZeroHeuristic ? 0d
+                        : Heur(edge.X, edge.Y, edge.Z, state.Destination, state.DestinationIsWater));
                     next.Parent = current;
                     next.Surface = edge.Surface;
                     next.Kind = edge.Kind;
                     next.Door = edge.Door;
                     next.Ladder = edge.Ladder;
                     next.SurfaceConnector = edge.SurfaceConnector;
+                    next.Water = edge.Water;
+                    next.WaterDepth = edge.Water ? edge.WaterDepth : 0;
+                    next.WaterAscend = edge.WaterAscend;
                     state.Open.Enqueue(next, next.F);
                 }
             }
@@ -2509,6 +2793,7 @@ namespace CompanionsMod
         {
             PrepNav();
             if (stats != null) stats.Outcome = "buscando";
+            bool destinationIsWater = IsWaterDestination(to);
             NodeRec start = StartNode(from, stats, nodeFilter, requireStartNodeSameHorizontalCell);
             if (start == null)
             {
@@ -2521,7 +2806,7 @@ namespace CompanionsMod
             var all = new Dictionary<(int, int, int), NodeRec>();
             var open = new PriorityQueue<NodeRec, double>();
             start.G = 0;
-            start.F = Heur(start.X, start.Y, start.Z, to);
+            start.F = Heur(start.X, start.Y, start.Z, to, destinationIsWater);
             all[(start.X, start.Y, start.Z)] = start;
             open.Enqueue(start, start.F);
 
@@ -2556,8 +2841,7 @@ namespace CompanionsMod
                 double hx = cur.X + 0.5 - to.X, hz = cur.Z + 0.5 - to.Z;
                 // No considerar llegado al jugador si está cerca en horizontal pero
                 // permanece en otro nivel (por ejemplo, arriba de una cueva o agujero).
-                bool withinGoalTolerance = Math.Sqrt(hx * hx + hz * hz) <= tol
-                    && Math.Abs(cur.Surface - to.Y) <= goalHeightTolerance;
+                bool withinGoalTolerance = IsAStarGoalNode(cur, to, tol, goalHeightTolerance, destinationIsWater);
                 bool isStartNode = cur.Parent == null;
                 if (withinGoalTolerance && requireDifferentStartNodeAsGoal && isStartNode)
                 {
@@ -2588,10 +2872,12 @@ namespace CompanionsMod
                         continue;
                     }
 
-                    double learnedPenalty = GetNavigationSearchRiskPenalty(
-                        learningSearch, cur, e, 0.40d);
+                    bool waterTransition = cur.Water || e.Water;
+                    double learnedPenalty = waterTransition
+                        ? GetWaterTransitionSearchPenalty(learningSearch, cur, e, 0.75d)
+                        : GetNavigationSearchRiskPenalty(learningSearch, cur, e, 0.40d);
                     double baseG = cur.G + e.Cost;
-                    double terrainPenalty = TerrainEdgePenalty(cur, e);
+                    double terrainPenalty = waterTransition ? 0d : TerrainEdgePenalty(cur, e);
                     double g = baseG + learnedPenalty + terrainPenalty;
                     if (all.TryGetValue(key, out NodeRec nn))
                     {
@@ -2607,13 +2893,16 @@ namespace CompanionsMod
                         all[key] = nn;
                     }
                     nn.G = g;
-                    nn.F = g + Heur(e.X, e.Y, e.Z, to);
+                    nn.F = g + Heur(e.X, e.Y, e.Z, to, destinationIsWater);
                     nn.Parent = cur;
                     nn.Surface = e.Surface;
                     nn.Kind = e.Kind;
                     nn.Door = e.Door;
                     nn.Ladder = e.Ladder;
                     nn.SurfaceConnector = e.SurfaceConnector;
+                    nn.Water = e.Water;
+                    nn.WaterDepth = e.Water ? e.WaterDepth : 0;
+                    nn.WaterAscend = e.WaterAscend;
                     open.Enqueue(nn, nn.F);
                 }
             }
@@ -2687,7 +2976,21 @@ namespace CompanionsMod
             while (idx < nodes.Count)
             {
                 NodeRec n = nodes[idx];
-                if (!Plain(n, anchor)) { raw.Add(StepOf(n)); anchor = n; idx++; continue; }
+                if (!Plain(n, anchor))
+                {
+                    PathStep step = StepOf(n);
+                    // El nodo inicial acuático representa la columna/superficie segura,
+                    // no la profundidad instantánea del cuerpo. Si el NPC empieza
+                    // sumergido, el primer waypoint debe conservar la orden de ascenso
+                    // aunque la superficie de ambas columnas sea prácticamente igual.
+                    if (idx == 1 && nodes[0].Water && step.WaterTransition
+                        && entity?.Pos != null && step.Target.Y > entity.Pos.Y + 0.45d)
+                        step.WaterAscend = true;
+                    raw.Add(step);
+                    anchor = n;
+                    idx++;
+                    continue;
+                }
 
                 int dirX = Math.Sign(n.X - anchor.X);
                 int dirZ = Math.Sign(n.Z - anchor.Z);
@@ -2904,6 +3207,24 @@ namespace CompanionsMod
         NodeRec StartNode(Vec3d pos, NavSearchStats stats = null, System.Func<Vec3d, bool> nodeFilter = null,
             bool requireSameHorizontalCell = false)
         {
+            // Si el origen del A* es la posición física del NPC y está dentro de agua,
+            // iniciar en su columna acuática validada. Las búsquedas de stands/objetivos
+            // ajenos siguen usando exclusivamente StartNode terrestre.
+            if (pos != null && entity?.Pos != null
+                && (entity.Swimming || entity.FeetInLiquid)
+                && Math.Abs(pos.X - entity.Pos.X) <= 0.20
+                && Math.Abs(pos.Y - entity.Pos.Y) <= 0.35
+                && Math.Abs(pos.Z - entity.Pos.Z) <= 0.20
+                && TryFindWaterStartNode(pos, out NodeRec waterStart))
+            {
+                Vec3d waterPosition = new Vec3d(waterStart.X + 0.5d, waterStart.Surface, waterStart.Z + 0.5d);
+                if (nodeFilter == null || nodeFilter(waterPosition))
+                {
+                    if (stats != null) { stats.StartChecked++; stats.StartValid++; }
+                    return waterStart;
+                }
+            }
+
             int x = (int)Math.Floor(pos.X), z = (int)Math.Floor(pos.Z);
             int y0 = (int)Math.Floor(pos.Y + 0.05);
             NodeRec best = null;
@@ -3055,6 +3376,15 @@ namespace CompanionsMod
         {
             int x = n.X, y = n.Y, z = n.Z;
 
+            // Los nodos acuáticos solo generan vecinos cardinales dentro de agua segura
+            // o una transición a suelo firme. No se aplican escaleras/Leaps terrestres
+            // desde el interior de la columna líquida.
+            if (n.Water)
+            {
+                ExpandWaterNeighbors(n, outEdges, stats);
+                return;
+            }
+
             // ---- movimientos horizontales (8 direcciones) evaluados con percepción local ----
             for (int dx = -1; dx <= 1; dx++)
             for (int dz = -1; dz <= 1; dz++)
@@ -3066,6 +3396,11 @@ namespace CompanionsMod
                 {
                     TerrainSample sensed = InspectTerrain(x + dx, y + dy, z + dz);
                     if (stats != null) stats.Neighbors++;
+                    // El agua en BlockLayersAccess.Fluid puede parecer aire para
+                    // InspectTerrain/TryStand. No insertar la misma celda shallow-water
+                    // como nodo terrestre y acuático con una sola clave (x,y,z): el
+                    // nodo acuático conserva profundidad y experiencia neuronal.
+                    if (IsSafeWaterCell(x + dx, y + dy, z + dz)) continue;
                     if (!sensed.Standable)
                     {
                         if (stats != null) stats.RejectUnstandable++;
@@ -3190,6 +3525,57 @@ namespace CompanionsMod
                 {
                     outEdges.Add(new Edge { X = x, Y = y - 1, Z = z, Surface = y - 1, Cost = 1.0 + (doorDown != null ? 3.0 : 0), Kind = StepKind.ClimbDown, Door = doorDown, Ladder = true });
                     if (stats != null) stats.ClimbDownEdges++;
+                }
+            }
+
+            // Tierra->agua se añade al mismo conjunto de aristas que el movimiento
+            // terrestre. La salida agua->tierra se genera al expandir el nodo acuático.
+            ExpandWaterNeighbors(n, outEdges, stats);
+        }
+
+        void ExpandWaterNeighbors(NodeRec from, List<Edge> outEdges, NavSearchStats stats = null)
+        {
+            if (from == null || outEdges == null) return;
+            for (int d = 0; d < WaterTraversalDirections.Length; d++)
+            {
+                int x = from.X + WaterTraversalDirections[d].X;
+                int z = from.Z + WaterTraversalDirections[d].Z;
+                bool hasWaterColumn = TryGetWaterColumn(x, z, from.Surface, 3,
+                    out int topY, out int depth, out double waterFeetY);
+                if (hasWaterColumn)
+                {
+                    double vertical = Math.Abs(waterFeetY - from.Surface);
+                    if (vertical <= (from.Water ? 1.05d : 1.15d))
+                    {
+                        double cost = depth <= 1 ? 1.0d : 1.25d;
+                        cost += vertical * 0.35d;
+                        if (from.Water && from.WaterDepth <= 1 && depth >= 2) cost += 0.25d;
+                        // Preferir el firme cuando ofrece una alternativa razonable, pero
+                        // nunca prohibir la travesía acuática necesaria para llegar al destino.
+                        if (!from.Water) cost += depth <= 1 ? 0.35d : 0.65d;
+                        outEdges.Add(new Edge
+                        {
+                            X = x, Y = topY, Z = z, Surface = waterFeetY, Cost = cost,
+                            Kind = StepKind.Walk, Water = true, WaterDepth = depth,
+                            WaterAscend = waterFeetY > from.Surface + 0.45d
+                        });
+                    }
+                }
+
+                // Aunque la columna vecina sea agua a otra altura no conectable, se
+                // sigue comprobando si existe una salida seca válida en esa dirección.
+                if (from.Water && TryFindWaterShoreStand(x, z, from.Surface, out double landSurface))
+                {
+                    TerrainSample shore = InspectTerrain(x, (int)Math.Floor(landSurface + 0.001d), z);
+                    double vertical = Math.Abs(landSurface - from.Surface);
+                    outEdges.Add(new Edge
+                    {
+                        X = x, Y = (int)Math.Floor(landSurface + 0.001d), Z = z,
+                        Surface = landSurface,
+                        Cost = 1.0d + vertical * 0.45d + Math.Max(0d, shore.EdgeRisk),
+                        Kind = StepKind.Walk, Water = false, WaterDepth = 0,
+                        WaterAscend = landSurface > from.Surface + 0.45d
+                    });
                 }
             }
         }

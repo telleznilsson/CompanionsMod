@@ -59,6 +59,11 @@ namespace CompanionsMod
         // Memoria de neutrales/retaliatorios: conserva la clasificación original por NPC.
         readonly Dictionary<long, long> retaliatoryHostileUntilMs = new Dictionary<long, long>();
         const long RetaliatoryHostileMemoryMs = 45000L;
+        // Mantener la asistencia dentro del máximo de persecución A* existente (28 bloques),
+        // reservando margen para la separación entre dueño y agresor.
+        internal const float OwnerDefenseAssistRadius = 26f;
+        long ownerDefenseThreatEntityId;
+        long ownerDefenseThreatUntilMs;
 
         // Memoria táctica separada: cualquier entidad que realmente cause daño físico o
         // de proyectil a este companion es un atacante reciente, aunque ya sea hostil por
@@ -208,6 +213,34 @@ namespace CompanionsMod
             if (!configuredRetaliator && !neutralRetaliator) return;
             if (attacker.Pos.Dimension != entity.Pos.Dimension) return;
 
+            RememberRetaliatoryHostile(attacker, neutralRetaliator,
+                "infligio dano al acompanante");
+        }
+
+        /// <summary>
+        /// Un mob o jugador que daña al dueño pasa a ser hostil para los acompañantes
+        /// contratados que están dentro de su radio de asistencia. Esta vía es separada
+        /// de RetaliatoryWhenAttacked: no altera las reglas globales del mob ni afecta
+        /// a otros jugadores/compañeros que no compartan este OwnerUid.
+        /// </summary>
+        internal void RegisterOwnerAttacker(Entity attacker)
+        {
+            if (entity?.World == null || entity.World.Side != EnumAppSide.Server || !IsHired
+                || attacker == null || !attacker.Alive || attacker == entity
+                || attacker.World != entity.World || attacker.Pos.Dimension != entity.Pos.Dimension
+                || attacker is IProjectile || attacker is EntityPlayerBot
+                || attacker.GetBehavior<EntityBehaviorCompanion>() != null) return;
+
+            if (attacker is EntityPlayer player && player.PlayerUID == OwnerUid) return;
+
+            RememberRetaliatoryHostile(attacker, !(attacker is EntityPlayer), "ataco al propietario");
+            ownerDefenseThreatEntityId = attacker.EntityId;
+            ownerDefenseThreatUntilMs = entity.World.ElapsedMilliseconds + RetaliatoryHostileMemoryMs;
+            worker?.RegisterOwnerDefenseThreatPending(attacker);
+        }
+
+        void RememberRetaliatoryHostile(Entity attacker, bool shareWithHostileTargeting, string reason)
+        {
             long nowMs = entity.World.ElapsedMilliseconds;
             if (retaliatoryHostileUntilMs.Count > 0)
             {
@@ -221,27 +254,53 @@ namespace CompanionsMod
                 if (expired != null)
                     foreach (long id in expired) retaliatoryHostileUntilMs.Remove(id);
             }
+
             bool firstProvocation = !retaliatoryHostileUntilMs.TryGetValue(attacker.EntityId, out long previousUntil)
                 || previousUntil <= nowMs;
             retaliatoryHostileUntilMs[attacker.EntityId] = nowMs + RetaliatoryHostileMemoryMs;
-            // El registro compartido solo es necesario para la nueva vía de animales neutrales.
-            // Las facciones ya configuradas por JSON siguen resolviéndose por su propio código.
-            if (neutralRetaliator)
-                CompanionHostiles.FlagRetaliator(attacker.EntityId, nowMs + RetaliatoryHostileMemoryMs, nowMs);
+            if (shareWithHostileTargeting)
+                CompanionHostiles.FlagRetaliator(attacker.EntityId,
+                    nowMs + RetaliatoryHostileMemoryMs, nowMs);
+
             if (firstProvocation && entity.Api is ICoreServerAPI serverApi)
             {
                 serverApi.Logger.Notification("[Companions #" + entity.EntityId + "] entidad retaliatoria "
-                    + attacker.Code + " (id=" + attacker.EntityId + ") infligio dano; sera hostil para este NPC "
-                    + "durante 45 s desde el ultimo ataque");
+                    + attacker.Code + " (id=" + attacker.EntityId + ") " + reason
+                    + "; sera hostil para este NPC durante 45 s desde el ultimo ataque");
             }
+        }
+
+        internal Entity GetOwnerDefenseThreat()
+        {
+            if (!IsHired || entity?.World == null || ownerDefenseThreatEntityId == 0L) return null;
+            long nowMs = entity.World.ElapsedMilliseconds;
+            if (ownerDefenseThreatUntilMs <= nowMs)
+            {
+                ownerDefenseThreatEntityId = 0L;
+                ownerDefenseThreatUntilMs = 0L;
+                return null;
+            }
+
+            Entity attacker = entity.World.GetEntityById(ownerDefenseThreatEntityId);
+            if (attacker == null || !attacker.Alive || attacker.World != entity.World
+                || attacker.Pos.Dimension != entity.Pos.Dimension
+                || entity.Pos.XYZ.DistanceTo(attacker.Pos.XYZ) > 28d
+                || !IsRetaliatoryHostile(attacker))
+            {
+                ownerDefenseThreatEntityId = 0L;
+                ownerDefenseThreatUntilMs = 0L;
+                return null;
+            }
+            return attacker;
         }
 
         internal bool IsRetaliatoryHostile(Entity candidate)
         {
             if (!IsHired || entity?.World == null || candidate == null || !candidate.Alive
                 || candidate.World != entity.World || candidate.Pos.Dimension != entity.Pos.Dimension) return false;
-            // Solo cuenta quien ya fue registrado tras dañar a este compañero (RegisterRetaliatoryHostile
-            // aplica el filtro de código/criatura neutral), así que basta consultar la memoria.
+            // La memoria puede originarse al dañar al propio compañero (con las reglas
+            // retaliatorias existentes) o al atacar al dueño. En ambos casos la clasificación
+            // solo pertenece a este NPC; nunca se vuelve hostil a todos los companions.
 
             if (!retaliatoryHostileUntilMs.TryGetValue(candidate.EntityId, out long untilMs)) return false;
             if (untilMs > entity.World.ElapsedMilliseconds) return true;
@@ -1417,8 +1476,9 @@ namespace CompanionsMod
 
         // ---------- Reducción de daño por armadura y protección pasiva de escudo ----------
         // Cada golpe de armadura cae en UNA zona (cabeza 20 %, pecho 50 %, piernas 30 %).
-        // El escudo aporta una reducción pasiva adicional: 20 % físico / 30 % proyectiles,
-        // escalada linealmente por la durabilidad restante. No ejecuta bloqueo activo.
+        // El escudo aporta una reducción pasiva adicional: +10 % relativo sobre los
+        // valores anteriores (22 % físico / 33 % proyectiles), escalada por durabilidad.
+        // No ejecuta bloqueo activo.
         struct ArmorStats { public float rel, flat; public int tier; public bool highRes; }
 
         int armorLogCount;
@@ -1450,8 +1510,9 @@ namespace CompanionsMod
         // utiliza estos mismos porcentajes que el daño real para no subestimar escudos.
         static float ShieldBaseProtection(bool projectileDamage, bool physicalDamage)
         {
-            if (projectileDamage) return 0.30f;
-            return physicalDamage ? 0.20f : 0f;
+            const float PassiveShieldProtectionBonus = 1.10f;
+            if (projectileDamage) return 0.30f * PassiveShieldProtectionBonus;
+            return physicalDamage ? 0.20f * PassiveShieldProtectionBonus : 0f;
         }
 
         ItemSlot FindShieldGearSlot(ItemStack heldShield)

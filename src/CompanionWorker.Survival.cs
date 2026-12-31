@@ -66,7 +66,39 @@ namespace CompanionsMod
             {
                 case SurvivalMotorPhase.Water:
                     EnsurePreservationStateLoaded();
-                    if (entity.Swimming || entity.FeetInLiquid)
+                    // FeetInLiquid por sí solo representa vadeo/rozamiento con la lámina,
+                    // no una emergencia. Se conserva esa señal para proteger una ruta
+                    // mixta planificada, pero WaterEscape solo se activa al nadar de verdad.
+                    bool physicallyTouchingLiquid = entity.Swimming || entity.FeetInLiquid;
+                    bool swimmingEmergency = entity.Swimming;
+                    // Solo el propietario real Combat puede aplazar la emergencia por un
+                    // foco válido. StormSafety puede ejecutar TryFight como subacción, pero
+                    // conserva la propiedad del coordinador: en ese caso WaterEscape debe
+                    // poder preemptar al padre si no existe una ruta acuática planificada.
+                    bool combatOwnsWaterMovement = swimmingEmergency && !waterEscapeActive
+                        && coordinatedTaskOwner == AutonomyIntent.Combat
+                        && HasActiveCombatTargetForWaterTraversal();
+                    bool plannedWaterRoute = physicallyTouchingLiquid
+                        && !waterEscapeActive
+                        && (HasPlannedWaterTraversal() || combatOwnsWaterMovement);
+                    if (plannedWaterRoute)
+                    {
+                        // Una ruta mixta ya preparada, o un combate con foco válido,
+                        // conserva el desplazamiento. No reclamar WaterEscape aquí:
+                        // Combat seguirá usando el mismo A* para buscar su aproximación.
+                        // La protección de caídas y su aprendizaje siguen activos.
+                        if (combatOwnsWaterMovement)
+                            LogCd("water-escape-deferred-combat", 4f,
+                                "mantengo Combat: el foco sigue vivo y validado; la aproximación usa el A* mixto sin preemptar el coordinador");
+                        waterDryTimer = 0f;
+                        waterDrySamples = 0;
+                        TickPreservationFallTracker();
+                        TickPreservationFallAssessment();
+                        if (preservationTrapped) TryNotifyPreservationHelp();
+                        TickSurvivalLearningMaintenance();
+                        return false;
+                    }
+                    if (swimmingEmergency)
                     {
                         if (sleeping || bedTrip)
                             CancelSleepState("salida de emergencia del agua", wakeCommittedSleep: true);
@@ -88,12 +120,35 @@ namespace CompanionsMod
                         TickWaterEscapeNavigation(dt);
                         return true;
                     }
-                    if (waterEscapeActive || swimming)
+                    if (waterEscapeActive && physicallyTouchingLiquid)
                     {
-                        // Swimming/FeetInLiquid puede fluctuar un tick al rozar una orilla,
-                        // entre bloques de agua o durante un salto. No liberar WaterEscape
-                        // por una única muestra seca: exigimos tiempo y varias observaciones
-                        // consecutivas antes de declarar que el acompañante salió realmente.
+                        // Dejar de nadar no equivale a estar fuera del agua: los pies
+                        // todavía pueden estar sumergidos en un vado poco profundo.
+                        // Mantener WaterEscape hasta que Swimming Y FeetInLiquid sean
+                        // falsos de forma sostenida; así no se libera sobre una orilla
+                        // que aún exige avanzar un tramo adicional.
+                        waterDrySamples = 0;
+                        waterDryTimer = 0f;
+                        TickWaterEscapeNavigation(dt);
+                        return true;
+                    }
+                    if (waterEscapeActive)
+                    {
+                        // No liberar WaterEscape por una única muestra seca: exigimos
+                        // tiempo y varias observaciones consecutivas antes de declarar
+                        // que el cuerpo completo salió realmente del agua.
+                        bool supportedDryShore = IsWaterEscapeOnSafeShore();
+                        if (!supportedDryShore)
+                        {
+                            // Swimming/FeetInLiquid pueden apagarse antes de confirmar
+                            // suelo firme (por ejemplo, durante una caída o en el borde).
+                            // No liberar el propietario hasta que el cuerpo esté seco y
+                            // apoyado en una superficie transitable.
+                            waterDrySamples = 0;
+                            waterDryTimer = 0f;
+                            SetJump(false);
+                            return true;
+                        }
                         waterDrySamples++;
                         waterDryTimer += Math.Min(0.25f, Math.Max(0f, dt));
                         if (waterDrySamples < 3 || waterDryTimer < 0.75f)
@@ -114,6 +169,14 @@ namespace CompanionsMod
                             DecisionLearningOutcome.Success);
                         if (comp?.IsHired == true && meaningfulWaterEscape)
                             RecordPersonalMemory(CompanionPersonalMemoryType.WaterEscapeCompleted, 0d);
+                    }
+                    if (!physicallyTouchingLiquid && !waterEscapeActive && swimming)
+                    {
+                        // Una ruta mixta puede terminar de salir del agua sin haber
+                        // reclamado WaterEscape. Limpiar locomoción visual no cancela A*.
+                        swimming = false;
+                        if (swimAnimOn) { swimAnimOn = false; StopAnim("swim"); }
+                        waterAscendPulseCooldown = 0f;
                     }
                     TickPreservationFallTracker();
                     TickPreservationFallAssessment();
@@ -182,40 +245,51 @@ namespace CompanionsMod
                         CancelSleepState("el viaje a la cama dejó de ser aplicable", wakeCommittedSleep: false);
 
                     Entity recentDamageThreat = FindNearestRecentDamageThreatForDefense();
-                    bool damageResponsePending = recentDamageThreat != null
+                    Entity ownerDefenseThreat = comp?.GetOwnerDefenseThreat();
+                    Entity damageResponseThreat = ownerDefenseThreat ?? recentDamageThreat;
+                    bool ownerDefenseResponse = ownerDefenseThreat != null;
+                    bool damageResponsePending = damageResponseThreat != null
                         || damageResponseCombatActive || damageResponseFleeActive;
                     if (damageResponsePending)
-                        BeginDamageResponseLearning(recentDamageThreat);
+                        BeginDamageResponseLearning(damageResponseThreat);
 
                     if (TickHealthRetreat())
                     {
                         RecordAutonomyIntent(AutonomyIntent.HealthRetreat);
                         return true;
                     }
+                    if (ownerDefenseResponse && (sleeping || bedTrip))
+                        CancelSleepState("el dueño recibió un ataque; despierto para defenderlo",
+                            wakeCommittedSleep: true);
                     EntityBehaviorHealth health = entity.GetBehavior<EntityBehaviorHealth>();
                     if (!retreating && health != null && health.MaxHealth > 0f
                         && health.Health / health.MaxHealth >= HealthRetreatResume)
                         CompleteSurvivalLearningObservation(DecisionLearningAction.SurvivalHealthRetreat,
                             DecisionLearningOutcome.Success);
 
-                    // Daño real de un atacante hostil interrumpe cualquier profesión y
-                    // cualquier orden (incluidos Seguir/Pausa). El rol elige la respuesta:
-                    // Guardian y trabajos con defensa cercana combaten; los demás perfiles productivos se retiran.
-                    // El estado de trabajo se conserva para reanudarse al despejar la zona.
+                    // Daño recibido por el compañero conserva la respuesta por perfil:
+                    // Guardia/defensa cercana combaten y los demás perfiles se retiran.
+                    // En cambio, un mob o jugador que daña al dueño fuerza defensa activa
+                    // para cualquier rol/orden. La retirada médica por salud sigue primero.
                     if (damageResponsePending)
                     {
-                        bool useCombatResponse = !damageResponseFleeActive
-                            && HasUsableCombatKit()
-                            && (role == CompanionRole.Guardian || recollectionCloseDefense);
+                        bool hasCombatKit = HasUsableCombatKit();
+                        bool useCombatResponse = ownerDefenseResponse
+                            ? hasCombatKit
+                            : (!damageResponseFleeActive && hasCombatKit
+                                && (role == CompanionRole.Guardian || recollectionCloseDefense));
+                        if (ownerDefenseResponse && !hasCombatKit)
+                            LogCd("owner-defense-no-combat-kit", 8f,
+                                "el agresor del dueño está registrado como hostil, pero no tengo arma ni ataque a distancia utilizable; aplico la respuesta segura de retirada");
                         if (useCombatResponse)
                         {
-                            if (TryFight(damageResponse: true, preferredThreat: recentDamageThreat))
+                            if (TryFight(damageResponse: true, preferredThreat: damageResponseThreat))
                             {
                                 RecordAutonomyIntent(AutonomyIntent.Combat);
                                 return true;
                             }
                         }
-                        else if (TryFlee(dt, recentDamageThreat, preserveWorkState: true))
+                        else if (TryFlee(dt, damageResponseThreat, preserveWorkState: true))
                         {
                             RecordAutonomyIntent(AutonomyIntent.Flee);
                             return true;
@@ -493,6 +567,21 @@ namespace CompanionsMod
             }
             LogCd("damage-response-pending", 2f,
                 "daño hostil recibido; marco respuesta defensiva antes de evaluar el siguiente trabajo");
+        }
+
+        internal void RegisterOwnerDefenseThreatPending(Entity attacker)
+        {
+            if (comp?.IsHired != true || entity?.Pos == null || attacker == null
+                || !attacker.Alive || attacker.Pos.Dimension != entity.Pos.Dimension
+                || comp.IsRetaliatoryHostile(attacker) != true) return;
+
+            // La agresión contra el dueño no es una amenaza de la que el NPC deba
+            // huir según su rol de trabajo: activa defensa para cualquier rol/orden.
+            // La retirada por salud sigue teniendo prioridad en el coordinador.
+            damageResponseCombatActive = true;
+            damageResponseFleeActive = false;
+            LogCd("owner-defense-response-pending", 2f,
+                "el atacante dañó al propietario; activo defensa inmediata sin limitarla al rol Guardian");
         }
 
         void BeginDamageResponseLearning(Entity attacker)

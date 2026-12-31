@@ -269,8 +269,8 @@ namespace CompanionsMod
             var candidates = new List<CombatPositionSearchCandidate>();
             var sampledCells = new HashSet<(int x, int y, int z)>();
             double facingAngle = Math.Atan2(current.Z - target.Pos.Z, current.X - target.Pos.X);
-            // Misma política geométrica de muestras que el arco: no hay un máximo
-            // artificial para la piedra. El alcance real queda en el Throwable vanilla.
+            // Las posiciones candidatas se limitan al mismo alcance táctico de 15 bloques
+            // que la validación directa, sin modificar las muestras ni el alcance del arco.
             double[] ranges = flyingTarget
                 ? new[] { 5.0d, 8.0d, 11.0d }
                 : new[] { idealRange, idealRange + 3.0d, Math.Max(minRange + 1.25d, idealRange - 2.5d) };
@@ -297,8 +297,8 @@ namespace CompanionsMod
                         if (guardCenter != null && !InsideGuardRadius(stand, guardCenter)) continue;
                         if (localCenter != null && localRadius > 0d
                             && stand.DistanceTo(localCenter) > localRadius) continue;
-                        double range = BowShotDistance(stand, target);
-                        if (range <= minRange) continue;
+                        double range = StoneShotDistance(stand, target);
+                        if (!IsCombatShotRangeValid(range, true, flyingTarget, meleeSwitchDistance)) continue;
                         double moveDistance = current.DistanceTo(stand);
                         // Mantener el mismo radio de desplazamiento A* que la búsqueda
                         // del arco; esto limita la ruta, no el alcance del proyectil.
@@ -531,7 +531,8 @@ namespace CompanionsMod
                     ? BowShotDistance(candidate.Stand, target) > (flyingTarget ? 1.5d : meleeSwitchDistance + 1.0d)
                         && HasClearShotFrom(candidate.Stand, target)
                     : mode == CombatPositionSearchMode.Stone
-                        ? BowShotDistance(candidate.Stand, target) > Math.Max(5.5d, meleeSwitchDistance + 1.0d)
+                        ? IsCombatShotRangeValid(StoneShotDistance(candidate.Stand, target), true,
+                            flyingTarget, meleeSwitchDistance)
                             && HasClearShotFrom(candidate.Stand, target)
                             && CanStoneTrajectoryReachFrom(candidate.Stand, target)
                     : HasMeleeLineOfSightFrom(candidate.Stand, target)

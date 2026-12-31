@@ -107,6 +107,9 @@ namespace CompanionsMod
             guardThreatRetreating = false;
             guardThreatEntityId = 0L;
             skinSuspendedForStorage = false;
+            skinAccessNeedsRevalidation = false;
+            skinResumeAccessRetryTimer = 0f;
+            skinResumeAccessFailures = 0;
             skinEmptyScanFailures = 0;
             damageResponseCombatActive = false;
             damageResponseFleeActive = false;
@@ -280,7 +283,7 @@ namespace CompanionsMod
                 case AutonomyIntent.WaterEscape:
                     // Mantener la propiedad durante la pequeña histéresis de salida:
                     // los flags vanilla pueden fluctuar un tick al tocar la orilla.
-                    return waterEscapeActive || entity.Swimming || entity.FeetInLiquid || swimming;
+                    return waterEscapeActive;
                 case AutonomyIntent.Combat:
                     // Combat solo permanece dueño mientras exista una acción de combate
                     // real, una respuesta a daño clasificada como combate o una retirada
@@ -311,6 +314,8 @@ namespace CompanionsMod
         void TaskCoordinatorBeginTick()
         {
             coordinatedTaskErrorCooldown = Math.Max(0f, coordinatedTaskErrorCooldown - dtNow);
+            if (skinResumeAccessRetryTimer > 0f)
+                skinResumeAccessRetryTimer = Math.Max(0f, skinResumeAccessRetryTimer - dtNow);
             // El cooldown de búsqueda se consume en el ciclo común, no dentro de
             // TrySkin(): el coordinador puede omitir TrySkin mientras el tiempo sea
             // positivo, y en ese caso un decremento interno nunca llegaría a ejecutarse.
@@ -449,6 +454,9 @@ namespace CompanionsMod
             {
                 coordinatedTaskState = CoordinatedTaskState.Active;
                 coordinatedTaskLastReason = reason ?? "continuidad";
+                if (requested == AutonomyIntent.CorpseSalvage && job == Job.Skin
+                    && (skinAccessNeedsRevalidation || skinSuspendedByPriority || skinSuspendedForStorage))
+                    skinPriorityTaskResumed = true;
                 return true;
             }
 
@@ -475,6 +483,9 @@ namespace CompanionsMod
                 {
                     coordinatedTaskState = CoordinatedTaskState.Active;
                     coordinatedTaskLastReason = reason ?? "continuidad tras reanudación";
+                    if (requested == AutonomyIntent.CorpseSalvage && job == Job.Skin
+                        && (skinAccessNeedsRevalidation || skinSuspendedByPriority || skinSuspendedForStorage))
+                        skinPriorityTaskResumed = true;
                     return true;
                 }
 
@@ -493,6 +504,13 @@ namespace CompanionsMod
 
                 if (current != AutonomyIntent.None)
                 {
+                    if (current == AutonomyIntent.CorpseSalvage && job == Job.Skin)
+                    {
+                        skinAccessNeedsRevalidation = IsGuardWorkProfile();
+                        skinPriorityTaskResumed = false;
+                        skinSuspendedByPriority = true;
+                        if (IsGuardWorkProfile()) guardSkinExcursion = true;
+                    }
                     if (IsTaskResumable(current)) TaskCoordinatorPushSuspended(current);
                     TaskCoordinatorTrace("PREEMPT " + AutonomyIntentName(current) + " → "
                         + AutonomyIntentName(requested) + "; motivo=" + (reason ?? "prioridad superior"));
@@ -504,6 +522,9 @@ namespace CompanionsMod
             coordinatedTaskOwnerSinceMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
             coordinatedTaskLastReason = reason ?? "solicitud";
             coordinatedTaskLastBlockReason = "-";
+            if (requested == AutonomyIntent.CorpseSalvage && job == Job.Skin
+                && (skinAccessNeedsRevalidation || skinSuspendedByPriority || skinSuspendedForStorage))
+                skinPriorityTaskResumed = true;
             TaskCoordinatorTrace("GRANT " + AutonomyIntentName(requested)
                 + "; prioridad=" + GetAutonomyPriority(requested)
                 + "; motivo=" + coordinatedTaskLastReason
@@ -547,6 +568,7 @@ namespace CompanionsMod
         void TaskCoordinatorSuspendCurrent(string reason)
         {
             if (coordinatedTaskOwner != AutonomyIntent.CorpseSalvage) return;
+            if (job == Job.Skin) skinAccessNeedsRevalidation = IsGuardWorkProfile();
             TaskCoordinatorPushSuspended(coordinatedTaskOwner);
             coordinatedTaskOwner = AutonomyIntent.None;
             coordinatedTaskState = CoordinatedTaskState.Suspended;
@@ -574,7 +596,10 @@ namespace CompanionsMod
                 coordinatedTaskState = CoordinatedTaskState.Active;
                 if (candidate == AutonomyIntent.CorpseSalvage
                     && job == Job.Skin && skinTarget != null && IsLootableCorpse(skinTarget))
+                {
                     skinPriorityTaskResumed = true;
+                    skinAccessNeedsRevalidation = IsGuardWorkProfile();
+                }
                 coordinatedTaskOwnerSinceMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
                 coordinatedTaskLastReason = "reanudar tarea suspendida";
                 TaskCoordinatorTrace("RESUME " + AutonomyIntentName(candidate)
@@ -606,6 +631,8 @@ namespace CompanionsMod
 
         bool TaskCoordinatorCanAttemptSkin()
         {
+            if (job == Job.Skin && skinAccessNeedsRevalidation && skinResumeAccessRetryTimer > 0f)
+                return false;
             if (coordinatedTaskOwner == AutonomyIntent.Deposit && depositing
                 && depPhase != DepPhase.Approach) return false;
             if (IsTaskEmergency(coordinatedTaskOwner)
@@ -667,6 +694,28 @@ namespace CompanionsMod
                 default:
                     return false;
             }
+        }
+
+        void TaskCoordinatorYieldCorpseSalvageForRetry(string reason)
+        {
+            if (coordinatedTaskOwner == AutonomyIntent.CorpseSalvage)
+            {
+                coordinatedTaskOwner = AutonomyIntent.None;
+                coordinatedTaskState = CoordinatedTaskState.None;
+                coordinatedTaskOwnerSinceMs = 0L;
+                coordinatedTaskLastReason = reason ?? "desollado cede el turno para revalidar el acceso";
+                coordinatedTaskLastBlockReason = "acceso al cadáver en espera de reintento";
+                coordinatedSuspendedTasks.Remove(AutonomyIntent.CorpseSalvage);
+                TaskCoordinatorTrace("YIELD desollar cadáver; " + coordinatedTaskLastReason
+                    + "; se conservan objetivo/progreso=" + (skinTarget?.EntityId.ToString() ?? "-")
+                    + "; progreso=" + skinElapsed.ToString("0.0") + "/" + skinDuration.ToString("0.0") + " s");
+                TaskCoordinatorResumeSuspended();
+                return;
+            }
+
+            // Defensa ante una llamada desde un estado ya liberado: quitar cualquier
+            // duplicado pendiente, pero no modificar al propietario de otra tarea.
+            coordinatedSuspendedTasks.Remove(AutonomyIntent.CorpseSalvage);
         }
 
         void TaskCoordinatorComplete(AutonomyIntent task, string reason)
@@ -838,7 +887,7 @@ namespace CompanionsMod
             // También puede reanudarse desde una liberación normal del coordinador
             // sin pasar por TaskCoordinatorResumeSuspended. Una vez concedido el claim,
             // los fallos A* posteriores sí pertenecen al acceso al cadáver.
-            if (hadActiveSkin && (skinSuspendedByPriority || skinSuspendedForStorage))
+            if (hadActiveSkin && (skinAccessNeedsRevalidation || skinSuspendedByPriority || skinSuspendedForStorage))
                 skinPriorityTaskResumed = true;
 
             bool didWork = hadActiveSkin ? TrySkin() : TrySkin(preparedCorpse, preparedStand, preparedPath);
@@ -1011,6 +1060,7 @@ namespace CompanionsMod
             else if (skinSuspendedForStorage && FreeStorageSlots() >= 2)
             {
                 skinSuspendedForStorage = false;
+                skinAccessNeedsRevalidation = IsGuardWorkProfile();
                 TaskCoordinatorLogResume(AutonomyIntent.CorpseSalvage,
                     "se liberaron espacios; reanudaré el mismo cadáver con el tiempo acumulado");
             }

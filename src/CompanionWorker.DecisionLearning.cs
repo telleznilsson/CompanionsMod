@@ -745,6 +745,9 @@ namespace CompanionsMod
             // La transición conserva sus tres bandas de profundidad/desnivel; la caché
             // añade además la clase semántica verificada de la celda destino.
             double vertical = rawVertical > 0.35d ? 1d : rawVertical < -0.35d ? -1d : 0d;
+            // Conservar exactamente la codificación histórica del formato 10:
+            // origen terrestre y agua poco profunda comparten su banda heredada.
+            // No desplazar las entradas que ya aprendió la red ni exigir migración.
             double sourceDepth = fromDepth <= 1 ? 1d : 2d;
             double destinationDepth = !destinationWater ? 0d : toDepth <= 1 ? 1d : 2d;
             // La transición se evalúa sobre la celda de destino, igual que las demás
@@ -777,37 +780,35 @@ namespace CompanionsMod
             return features;
         }
 
-        double GetWaterTransitionSearchPenalty(NodeRec from, NodeRec to)
+        double GetWaterTransitionSearchPenalty(NavigationLearningSearchCache cache,
+            NodeRec from, Edge edge, double maximumPenalty)
         {
-            if (from == null || to == null || !from.Water
+            if (cache == null || from == null || !(from.Water || edge.Water)
                 || !HasDecisionLearningExperience(DecisionLearningDomain.Navigation,
                     DecisionLearningAction.NavigationWaterTransition)) return 0d;
 
-            int fromDepthBucket = from.WaterDepth <= 1 ? 0 : 1;
-            int toDepthBucket = !to.Water ? 0 : to.WaterDepth <= 1 ? 1 : 2;
-            int verticalBucket = to.Surface > from.Surface + 0.35d ? 2
-                : to.Surface < from.Surface - 0.35d ? 0 : 1;
-            int transitionClass = (fromDepthBucket * 3 + toDepthBucket) * 3 + verticalBucket;
-
+            int toDepth = edge.Water ? edge.WaterDepth : 0;
             Vec3d fromPosition = new Vec3d(from.X + 0.5d, from.Surface, from.Z + 0.5d);
-            Vec3d destination = new Vec3d(to.X + 0.5d, to.Surface, to.Z + 0.5d);
-            TerrainColumn destinationContext = ReadTerrainColumn(to.X, to.Y, to.Z);
-            // Una celda no observada no aporta contexto semántico verificable; no
-            // reutilizamos una predicción de otra zona ni convertimos el desconocido en vacío.
+            Vec3d destination = new Vec3d(edge.X + 0.5d, edge.Surface, edge.Z + 0.5d);
+            TerrainColumn destinationContext = ReadTerrainColumn(edge.X, edge.Y, edge.Z);
+            // Sin cobertura verificada, la red no altera el coste físico del grafo.
             if (!destinationContext.Observed) return 0d;
             if (GetWorldAwarenessLearningFeatures(destination) == null) return 0d;
             float[] features = BuildWaterTransitionLearningFeatures(fromPosition,
-                from.WaterDepth, destination, to.WaterDepth, to.Water,
-                !to.Water, waterExitFailureStreak);
+                from.Water ? from.WaterDepth : 0, destination, toDepth, edge.Water,
+                from.Water && !edge.Water, waterExitFailureStreak);
             if (features == null) return 0d;
             ulong cacheKey = GetDecisionLearningFeatureCacheKey(features);
-            if (waterExitLearningPenaltyCache.TryGetValue(cacheKey, out double cachedPenalty))
+            if (cache.Penalties.TryGetValue(cacheKey, out double cachedPenalty))
                 return cachedPenalty;
-            if (waterExitLearningPenaltyCache.Count >= NavigationLearningSearchCache.MaxEvaluations)
+            if (cache.Penalties.Count >= NavigationLearningSearchCache.MaxEvaluations)
                 return 0d;
 
-            double penalty = GetLearnedRiskPenalty(features, 0.75d);
-            waterExitLearningPenaltyCache[cacheKey] = penalty;
+            // Misma caché acotada por ruta que el aprendizaje terrestre: máximo 48
+            // inferencias por búsqueda y sin doble evaluación en ambos motores.
+            double penalty = GetLearnedRiskPenalty(features,
+                Math.Max(0d, Math.Min(0.75d, maximumPenalty)));
+            cache.Penalties[cacheKey] = penalty;
             return penalty;
         }
 
@@ -818,14 +819,19 @@ namespace CompanionsMod
             DiscardNavigationLearningRoute(DecisionLearningOutcome.NotExecuted);
             navigationLearningRoute = null;
             navigationLearningReported = null;
-            if (steps == null || steps.Count == 0 || entity?.Pos == null) return;
+            if (steps == null || steps.Count == 0 || entity?.Pos == null)
+            {
+                UpdateWaterRouteKind(null);
+                return;
+            }
+            UpdateWaterRouteKind(steps);
             navigationLearningRoute = new List<float[]>(steps.Count);
             navigationLearningReported = new bool[steps.Count];
             Vec3d previous = entity.Pos.XYZ.Clone();
             for (int i = 0; i < steps.Count; i++)
             {
                 PathStep step = steps[i];
-                if (step.WaterTransition || waterEscapeRouteActive)
+                if (step.WaterTransition)
                 {
                     float[] waterFeatures = BuildWaterTransitionLearningFeatures(
                         step.WaterFromPosition ?? previous, step.WaterFromDepth,

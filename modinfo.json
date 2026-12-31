@@ -5,8 +5,8 @@
   "authors": [
     "Nilsson"
   ],
-  "description": "CompanionsMod 0.12.80 Guard Combat Stone Throw + Tree Scan Fix6 StoneLaunchForceBoost1. Builds on Fix5 ballistic stone aiming and increases the companion's stone launch velocity by 30% after the vanilla Throwable creates the projectile. The same 1.30 multiplier is used by the ballistic solver and A* firing-position feasibility checks. The change is scoped to the spawned companion stone: it does not mutate the shared collectible ProjectileSpeed, affect player/other NPC throws, or alter post-launch passive physics, damage, accuracy, dispersion, collision, animation, sound, ammunition, impact attribution, shared A*, guard scan, TreeScan, or existing protections.",
-  "version": "0.12.80-guard-combat-stonethrow-treescan-fix6-stonelaunchforceboost1",
+  "description": "CompanionsMod: NPC companion management, appearance and clothing customization, equipment, combat, navigation, survival, coordination and neural learning systems.",
+  "version": "0.13.1-dev.2",
   "side": "Universal",
   "requiredOnClient": true,
   "requiredOnServer": true,

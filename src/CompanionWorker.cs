@@ -303,6 +303,11 @@ namespace CompanionsMod
         // un fallo A* pertenece a la prioridad superior; una vez reanudada, un fallo
         // de acceso sí puede registrar el cadáver como inaccesible.
         bool skinPriorityTaskResumed;
+        // Toda reanudación de un desollado de Guardia/Trabajo debe recalcular su acceso
+        // desde la posición actual y volver a comprobar cadáveres apilados antes de mover.
+        bool skinAccessNeedsRevalidation;
+        float skinResumeAccessRetryTimer;
+        int skinResumeAccessFailures;
         // Registro temporal compartido de fallos de acceso a cadáveres.
         // Cada fallo cuenta una vez por comprobación de ruta o bloqueo real, nunca por tick.
         struct CorpseAccessFailure
@@ -313,6 +318,13 @@ namespace CompanionsMod
         }
         readonly Dictionary<long, CorpseAccessFailure> badCorpses = new Dictionary<long, CorpseAccessFailure>();
         readonly Dictionary<string, BlockDropItemStack[]> dropCache = new Dictionary<string, BlockDropItemStack[]>();
+
+        // Presupuesto compartido por todo el escaneo de cadáveres apilados; evita
+        // que varios cuerpos bloqueados multipliquen el coste máximo de A* en un tick.
+        sealed class SkinPathSearchBudget
+        {
+            public int RemainingExpansions;
+        }
 
         // Emergencia de hambre: sin comida utilizable a 500 de saciedad, suspende el
         // trabajo y espera en el lugar actual. Solo las respuestas defensivas pueden
@@ -1450,6 +1462,7 @@ namespace CompanionsMod
             waterRouteKind = WaterRouteKind.None;
             waterDryTimer = 0f;
             waterDrySamples = 0;
+            plannedWaterTraversalGraceUntilMs = 0L;
             SetJump(false);
             directMode = false;
             StopNav();
@@ -2859,6 +2872,231 @@ namespace CompanionsMod
                 && Math.Abs(stand.Y - corpse.Pos.Y) <= 1.25;
         }
 
+        bool IsActiveCorpseObstacle(Entity otherCorpse, Entity targetCorpse)
+        {
+            if (otherCorpse == null || otherCorpse == targetCorpse
+                || (targetCorpse != null && otherCorpse.EntityId == targetCorpse.EntityId)
+                || otherCorpse.Alive || otherCorpse.Code == null || otherCorpse.Pos == null
+                || entity?.Pos == null || otherCorpse.SelectionBox == null
+                || otherCorpse.Pos.Dimension != entity.Pos.Dimension)
+                return false;
+
+            // LootCorpse marca harvested antes de solicitar DeadDecay.DecayNow().
+            // GetEntitiesAround puede seguir devolviendo esa misma referencia durante
+            // el escaneo actual; una entidad ya cosechada no debe bloquear otros cadáveres.
+            return otherCorpse.WatchedAttributes == null
+                || !otherCorpse.WatchedAttributes.GetBool("harvested", false);
+        }
+
+        bool SkinActorOverlapsOtherCorpse(Vec3d actorFeet, Entity otherCorpse)
+        {
+            if (actorFeet == null || entity?.Pos == null || entity.SelectionBox == null
+                || !IsActiveCorpseObstacle(otherCorpse, null))
+                return false;
+
+            Cuboidf actorBox = entity.SelectionBox;
+            Cuboidf corpseBox = otherCorpse.SelectionBox;
+            const double clearance = 0.035d;
+            double actorMinX = actorFeet.X + actorBox.X1;
+            double actorMaxX = actorFeet.X + actorBox.X2;
+            double actorMinY = actorFeet.Y + actorBox.Y1;
+            double actorMaxY = actorFeet.Y + actorBox.Y2;
+            double actorMinZ = actorFeet.Z + actorBox.Z1;
+            double actorMaxZ = actorFeet.Z + actorBox.Z2;
+
+            double corpseMinX = otherCorpse.Pos.X + corpseBox.X1 - clearance;
+            double corpseMaxX = otherCorpse.Pos.X + corpseBox.X2 + clearance;
+            double corpseMinY = otherCorpse.Pos.Y + corpseBox.Y1 - clearance;
+            double corpseMaxY = otherCorpse.Pos.Y + corpseBox.Y2 + clearance;
+            double corpseMinZ = otherCorpse.Pos.Z + corpseBox.Z1 - clearance;
+            double corpseMaxZ = otherCorpse.Pos.Z + corpseBox.Z2 + clearance;
+
+            return actorMaxX > corpseMinX && actorMinX < corpseMaxX
+                && actorMaxY > corpseMinY && actorMinY < corpseMaxY
+                && actorMaxZ > corpseMinZ && actorMinZ < corpseMaxZ;
+        }
+
+        Entity FindCorpseBlockingSkinSegment(Vec3d from, Vec3d to, Entity targetCorpse,
+            Entity[] nearbyCorpses, bool allowEscapeFromInitialOverlap)
+        {
+            if (from == null || to == null || entity?.Pos == null
+                || nearbyCorpses == null || nearbyCorpses.Length == 0)
+                return null;
+
+            double dx = to.X - from.X;
+            double dy = to.Y - from.Y;
+            double dz = to.Z - from.Z;
+            double distance = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+            int samples = Math.Max(1, (int)Math.Ceiling(distance / 0.20d));
+
+            foreach (Entity other in nearbyCorpses)
+            {
+                if (!IsActiveCorpseObstacle(other, targetCorpse)) continue;
+                // El destino debe quedar libre incluso cuando el tramo es de longitud cero.
+                if (SkinActorOverlapsOtherCorpse(to, other)) return other;
+
+                bool startsOverlapping = SkinActorOverlapsOtherCorpse(from, other);
+                double ignoreUntil = allowEscapeFromInitialOverlap && startsOverlapping
+                    ? Math.Min(0.45d, distance * 0.5d) : 0d;
+                for (int i = 0; i <= samples; i++)
+                {
+                    double travelled = distance * i / samples;
+                    if (travelled <= ignoreUntil) continue;
+                    double t = i / (double)samples;
+                    Vec3d sample = new Vec3d(from.X + dx * t, from.Y + dy * t, from.Z + dz * t);
+                    if (SkinActorOverlapsOtherCorpse(sample, other)) return other;
+                }
+            }
+            return null;
+        }
+
+        int CountNearbyStackedCorpses(Entity targetCorpse, Entity[] nearbyCorpses)
+        {
+            if (targetCorpse?.Pos == null || targetCorpse.SelectionBox == null || nearbyCorpses == null)
+                return 0;
+
+            Cuboidf targetBox = targetCorpse.SelectionBox;
+            double minX = targetCorpse.Pos.X + targetBox.X1 - 0.35d;
+            double maxX = targetCorpse.Pos.X + targetBox.X2 + 0.35d;
+            double minY = targetCorpse.Pos.Y + targetBox.Y1 - 0.45d;
+            double maxY = targetCorpse.Pos.Y + targetBox.Y2 + 0.45d;
+            double minZ = targetCorpse.Pos.Z + targetBox.Z1 - 0.35d;
+            double maxZ = targetCorpse.Pos.Z + targetBox.Z2 + 0.35d;
+            int count = 0;
+
+            foreach (Entity other in nearbyCorpses)
+            {
+                if (!IsActiveCorpseObstacle(other, targetCorpse)) continue;
+                if (other.Pos.Dimension != targetCorpse.Pos.Dimension) continue;
+                Cuboidf box = other.SelectionBox;
+                double otherMinX = other.Pos.X + box.X1;
+                double otherMaxX = other.Pos.X + box.X2;
+                double otherMinY = other.Pos.Y + box.Y1;
+                double otherMaxY = other.Pos.Y + box.Y2;
+                double otherMinZ = other.Pos.Z + box.Z1;
+                double otherMaxZ = other.Pos.Z + box.Z2;
+                if (otherMaxX > minX && otherMinX < maxX
+                    && otherMaxY > minY && otherMinY < maxY
+                    && otherMaxZ > minZ && otherMinZ < maxZ)
+                    count++;
+            }
+            return count;
+        }
+
+        bool IsGuardSkinRouteClearOfCorpseStack(Vec3d origin, List<PathStep> route,
+            Entity targetCorpse, Entity[] nearbyCorpses, out Entity blocker)
+        {
+            blocker = null;
+            if (origin == null || route == null) return false;
+            Vec3d previous = origin;
+            bool firstSegment = true;
+            foreach (PathStep step in route)
+            {
+                if (step.Target == null) return false;
+                blocker = FindCorpseBlockingSkinSegment(previous, step.Target, targetCorpse,
+                    nearbyCorpses, firstSegment);
+                if (blocker != null) return false;
+                previous = step.Target;
+                firstSegment = false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Recalcula el acceso al mismo cadáver al reanudar CorpseSalvage. No reclama ni
+        /// libera tareas: solo valida geometría y devuelve un punto/ruta para TrySkin.
+        /// Así la suspensión del coordinador no puede reutilizar un waypoint obsoleto.
+        /// </summary>
+        bool TryFindResumedGuardSkinAccess(Entity targetCorpse, out Vec3d stand,
+            out List<PathStep> route, out string detail)
+        {
+            stand = null;
+            route = null;
+            detail = "sin detalle";
+            if (targetCorpse?.Pos == null || entity?.Pos == null || sapi?.World == null)
+            {
+                detail = "objetivo o mundo no disponible";
+                return false;
+            }
+            if (targetCorpse.WatchedAttributes != null
+                && targetCorpse.WatchedAttributes.GetBool("harvested", false))
+            {
+                detail = "el cadáver ya fue cosechado durante la suspensión";
+                return false;
+            }
+
+            Vec3d origin = entity.Pos.XYZ;
+            float radius = (float)GuardSkinExcursionMaxDistance;
+            Entity[] found = sapi.World.GetEntitiesAround(origin, radius, radius,
+                e => e != null && e != entity && !e.Alive && e.Code != null
+                    && e.Pos != null && e.Pos.Dimension == entity.Pos.Dimension
+                    && (e.WatchedAttributes == null || !e.WatchedAttributes.GetBool("harvested", false)));
+            var nearbyList = found == null ? new List<Entity>() : new List<Entity>(found);
+            bool targetIncluded = false;
+            foreach (Entity other in nearbyList)
+            {
+                if (other == targetCorpse || other.EntityId == targetCorpse.EntityId)
+                {
+                    targetIncluded = true;
+                    break;
+                }
+            }
+            if (!targetIncluded) nearbyList.Add(targetCorpse);
+            Entity[] nearby = nearbyList.ToArray();
+
+            int stackedNeighbors = CountNearbyStackedCorpses(targetCorpse, nearby);
+            bool hasCorpseStack = stackedNeighbors > 0;
+            const int normalStandChecks = 2;
+            int standChecks = hasCorpseStack ? 4 : normalStandChecks;
+            int expansionLimit = hasCorpseStack ? 1750 : 0;
+            SkinPathSearchBudget sharedBudget = hasCorpseStack
+                ? new SkinPathSearchBudget { RemainingExpansions = MaxExpand } : null;
+            int approachRejected = 0;
+            int routeRejected = 0;
+            Entity lastBlocker = null;
+
+            System.Func<Vec3d, bool> standFilter = p =>
+            {
+                if (!CanSkinFromStand(p, targetCorpse)) return false;
+                Entity blocker = FindCorpseBlockingSkinSegment(origin, p, targetCorpse, nearby,
+                    allowEscapeFromInitialOverlap: true);
+                if (blocker == null) return true;
+                approachRejected++;
+                lastBlocker = blocker;
+                return false;
+            };
+            System.Func<List<PathStep>, bool> pathFilter = candidatePath =>
+            {
+                if (IsGuardSkinRouteClearOfCorpseStack(origin, candidatePath, targetCorpse, nearby,
+                    out Entity blocker)) return true;
+                routeRejected++;
+                if (blocker != null) lastBlocker = blocker;
+                return false;
+            };
+
+            stand = FindAccessibleStandNear(targetCorpse.Pos.AsBlockPos, 1, true, standChecks,
+                null, standFilter, 0.3, out route, rejectEmptyPathOutsideArrival: true,
+                pathExpansionLimit: expansionLimit, pathFilter: pathFilter,
+                sharedPathBudget: sharedBudget);
+
+            if (stand == null || route == null || !CanSkinFromStand(stand, targetCorpse))
+            {
+                detail = "sin punto/ruta libre; accesosDirectosBloqueados=" + approachRejected
+                    + "; rutasConColisión=" + routeRejected
+                    + "; vecinosApilados=" + stackedNeighbors
+                    + "; expansionesRestantes=" + (sharedBudget?.RemainingExpansions ?? -1)
+                    + "; bloqueador=" + (lastBlocker?.Code?.ToString() ?? "ninguno");
+                stand = null;
+                route = null;
+                return false;
+            }
+
+            detail = "punto=" + stand + "; pasos=" + route.Count
+                + "; vecinosApilados=" + stackedNeighbors
+                + "; accesosDescartados=" + (approachRejected + routeRejected);
+            return true;
+        }
+
         /// <summary>
         /// Para Guardia/Trabajo, busca cadáveres en una esfera móvil de 20 bloques
         /// centrada en el NPC y solo acepta aquellos con una posición adyacente cuya
@@ -2891,6 +3129,10 @@ namespace CompanionsMod
             const double maxDistanceSq = 20.0 * 20.0;
             const int maxCorpseCandidates = 3;
             const int maxStandPathChecks = 2;
+            SkinPathSearchBudget stackedPathBudget = new SkinPathSearchBudget
+            {
+                RemainingExpansions = MaxExpand
+            };
             int testedCandidates = 0;
             int alreadyHarvested = 0;
             int coolingDown = 0;
@@ -2901,6 +3143,7 @@ namespace CompanionsMod
 
             foreach (Entity candidate in nearby)
             {
+                if (stackedPathBudget.RemainingExpansions <= 0) break;
                 if (candidate == null) continue;
                 if (origin.SquareDistanceTo(candidate.Pos.X, candidate.Pos.Y, candidate.Pos.Z) > maxDistanceSq)
                     continue;
@@ -2931,19 +3174,67 @@ namespace CompanionsMod
                     continue;
                 }
                 if (testedCandidates >= maxCorpseCandidates) break;
-                testedCandidates++;
 
-                // r=1 mantiene el punto de interacción junto al cuerpo. El ayudante
-                // comprueba hasta dos posiciones y cada una debe tener una ruta real.
+                // Si hay cadáveres apilados junto al objetivo, probar más lados, pero
+                // descartar primero los corredores que atraviesan sus cajas físicas.
+                // Así evitamos gastar MaxExpand en una aproximación que el cuerpo de
+                // otro cadáver bloquea aunque A* solo vea el terreno y los bloques.
+                int stackedNeighbors = CountNearbyStackedCorpses(candidate, nearby);
+                bool hasCorpseStack = stackedNeighbors > 0;
+                if (hasCorpseStack && stackedPathBudget.RemainingExpansions <= 0) break;
+                testedCandidates++;
+                int skinStandChecks = hasCorpseStack ? 4 : maxStandPathChecks;
+                int skinExpansionLimit = hasCorpseStack ? Math.Min(1750, stackedPathBudget.RemainingExpansions) : 0;
+                int stackApproachRejected = 0;
+                int stackRouteRejected = 0;
+                Entity lastStackingBlocker = null;
+                System.Func<Vec3d, bool> skinStandFilter = p =>
+                {
+                    if (!CanSkinFromStand(p, candidate)) return false;
+                    Entity blocker = FindCorpseBlockingSkinSegment(origin, p, candidate, nearby,
+                        allowEscapeFromInitialOverlap: true);
+                    if (blocker == null) return true;
+                    stackApproachRejected++;
+                    lastStackingBlocker = blocker;
+                    return false;
+                };
+                System.Func<List<PathStep>, bool> skinRouteFilter = route =>
+                {
+                    if (IsGuardSkinRouteClearOfCorpseStack(origin, route, candidate, nearby,
+                        out Entity blocker)) return true;
+                    stackRouteRejected++;
+                    if (blocker != null) lastStackingBlocker = blocker;
+                    return false;
+                };
+
                 Vec3d stand = FindAccessibleStandNear(candidate.Pos.AsBlockPos, 1, true,
-                    maxStandPathChecks, null, p => CanSkinFromStand(p, candidate), 0.3,
-                    out List<PathStep> route, rejectEmptyPathOutsideArrival: true);
+                    skinStandChecks, null, skinStandFilter, 0.3,
+                    out List<PathStep> route, rejectEmptyPathOutsideArrival: true,
+                    pathExpansionLimit: skinExpansionLimit, pathFilter: skinRouteFilter,
+                    sharedPathBudget: hasCorpseStack ? stackedPathBudget : null);
                 if (stand == null || route == null || !CanSkinFromStand(stand, candidate))
                 {
                     failedAccess++;
+                    if (stackApproachRejected > 0 || stackRouteRejected > 0)
+                    {
+                        LogCd("skin-guard-stack-blocked-" + candidate.EntityId, 15f,
+                            "descarto accesos de desollado bloqueados por otros cadáveres; objetivo="
+                            + candidate.Code + " (#" + candidate.EntityId + ")"
+                            + "; bloqueador=" + (lastStackingBlocker?.Code?.ToString() ?? "desconocido")
+                            + (lastStackingBlocker != null ? " (#" + lastStackingBlocker.EntityId + ")" : "")
+                            + "; accesosDirectosBloqueados=" + stackApproachRejected
+                            + "; rutasConColisión=" + stackRouteRejected
+                            + "; vecinosApilados=" + stackedNeighbors
+                            + "; A* limitado por intento=" + (hasCorpseStack ? skinExpansionLimit : MaxExpand));
+                    }
                     RegisterCorpseAccessFailure(candidate, true);
                     continue;
                 }
+                if (hasCorpseStack && (stackApproachRejected > 0 || stackRouteRejected > 0))
+                    LogCd("skin-guard-stack-alternative-" + candidate.EntityId, 10f,
+                        "encontré un acceso alternativo al cadáver evitando la pila; lados descartados="
+                        + (stackApproachRejected + stackRouteRejected)
+                        + "; vecinosApilados=" + stackedNeighbors + "; punto=" + stand);
 
                 accessibleStand = stand;
                 accessiblePath = route;
@@ -3070,6 +3361,7 @@ namespace CompanionsMod
 
             skinSuspendedByPriority = true;
             skinPriorityTaskResumed = false;
+            skinAccessNeedsRevalidation = IsGuardWorkProfile();
             if (IsGuardWorkProfile())
             {
                 // El objetivo ya fue validado para una excursión del Guardia. Una retirada
@@ -3172,6 +3464,8 @@ namespace CompanionsMod
             if (skinSuspendedForStorage)
             {
                 skinSuspendedForStorage = false;
+                skinAccessNeedsRevalidation = IsGuardWorkProfile();
+                skinPriorityTaskResumed = true;
                 TaskCoordinatorLogResume(AutonomyIntent.CorpseSalvage, "hay espacio de nuevo; retomo el mismo cadáver y su progreso");
             }
 
@@ -3193,6 +3487,8 @@ namespace CompanionsMod
                 Vec3d accessibleStand = prevalidatedStand;
                 skinTarget = corpse;
                 skinStand = accessibleStand;
+                skinAccessNeedsRevalidation = false;
+                skinResumeAccessFailures = 0;
                 if (IsGuardWorkProfile() && skinStand != null)
                 {
                     double standDx = skinStand.X - entity.Pos.X;
@@ -3234,6 +3530,57 @@ namespace CompanionsMod
                     double distance = entity.Pos.XYZ.DistanceTo(corpse.Pos.XYZ);
                     Log("inicio excursión temporal de desollado fuera del puesto; cadáver a "
                         + distance.ToString("0.0") + " bloques, conservaré el hogar y volveré a la patrulla al terminar");
+                }
+            }
+
+            // Una suspensión puede cambiar la posición del NPC, la pila de cadáveres o
+            // el espacio libre alrededor del objetivo. Revalidar el mismo cadáver antes
+            // de reutilizar su antiguo stand; no perder skinElapsed/skinDuration.
+            if (job == Job.Skin && skinAccessNeedsRevalidation && IsGuardWorkProfile()
+                && IsLootableCorpse(skinTarget) && CanSkinInCurrentMode(skinTarget))
+            {
+                if (TryFindResumedGuardSkinAccess(skinTarget, out Vec3d resumedStand,
+                    out List<PathStep> resumedPath, out string revalidationDetail))
+                {
+                    skinStand = resumedStand;
+                    prevalidatedStand = resumedStand;
+                    prevalidatedPath = resumedPath;
+                    skinAccessNeedsRevalidation = false;
+                    skinResumeAccessFailures = 0;
+                    Log("revalidé el acceso al mismo cadáver al reanudar el desollado; "
+                        + revalidationDetail + "; progreso conservado="
+                        + skinElapsed.ToString("0.0") + "/" + skinDuration.ToString("0.0") + " s");
+                }
+                else
+                {
+                    skinResumeAccessFailures++;
+                    skinPriorityTaskResumed = false;
+                    SetHeld(null);
+                    StopNav();
+                    if (skinResumeAccessFailures >= 3)
+                    {
+                        Entity failedCorpse = skinTarget;
+                        RegisterCorpseAccessFailure(failedCorpse, true);
+                        ResetJob();
+                        ScheduleSkinNoCandidateRetry("tres revalidaciones de reanudación sin acceso libre; "
+                            + revalidationDetail);
+                        TaskCoordinatorComplete(AutonomyIntent.CorpseSalvage,
+                            "acceso al cadáver obstruido tras tres reanudaciones");
+                        Log("abandono temporal del cadáver tras tres revalidaciones fallidas; se conserva el cooldown "
+                            + "para probar otro cuerpo sin bloquear el coordinador");
+                    }
+                    else
+                    {
+                        skinResumeAccessRetryTimer = 8f;
+                        TaskCoordinatorYieldCorpseSalvageForRetry(
+                            "acceso obstruido al reanudar; conservaré objetivo y progreso para reintentar");
+                        LogCd("skin-resume-access-retry-" + skinTarget.EntityId, 8f,
+                            "no reanudo el movimiento hacia el cadáver porque el acceso cambió durante la suspensión; "
+                            + revalidationDetail + "; mantengo el mismo objetivo y "
+                            + skinElapsed.ToString("0.0") + "/" + skinDuration.ToString("0.0")
+                            + " s; reintentaré tras 8 s");
+                    }
+                    return false;
                 }
             }
 
@@ -3502,6 +3849,20 @@ namespace CompanionsMod
                     || (fleeing && fleeThreatEntityId == target.EntityId));
         }
 
+        // Durante una travesía acuática no permitir que WaterEscape preempta un
+        // combate cuyo foco sigue validado. La navegación de combate utiliza el A*
+        // mixto para alcanzar una posición de ataque; al perderse el foco, el escape
+        // de emergencia vuelve a poder reclamar su prioridad normal.
+        bool HasActiveCombatTargetForWaterTraversal()
+        {
+            if (!fighting || combatDiagnosticTargetEntityId == 0L
+                || sapi?.World == null || entity?.Pos == null) return false;
+            Entity target = sapi.World.GetEntityById(combatDiagnosticTargetEntityId);
+            return target != null && target.Alive && target.Pos != null
+                && target.Pos.Dimension == entity.Pos.Dimension
+                && IsCombatTarget(target);
+        }
+
         void TraceCombatTargetLost(string reason)
         {
             if (combatDiagnosticTargetEntityId == 0) return;
@@ -3616,6 +3977,8 @@ namespace CompanionsMod
         bool TryFight(bool stormDefense = false, bool damageResponse = false, Entity preferredThreat = null)
         {
             if (sleeping && !stormDefense) return false;
+            Entity ownerDefenseThreat = comp?.GetOwnerDefenseThreat();
+            bool ownerDefenseMode = ownerDefenseThreat != null && IsHostile(ownerDefenseThreat);
             combatTargetValidationPending = false;
             combatNavigationLocalContextKnown = false;
             combatNavigationLocalCenter = null;
@@ -3637,7 +4000,7 @@ namespace CompanionsMod
             {
                 combatSessionDefenseAnchor = null;
             }
-            if (!stormDefense && !temporalStormSafetyActive && recollectionDefense
+            if (!stormDefense && !ownerDefenseMode && !temporalStormSafetyActive && recollectionDefense
                 && (fleeing || damageResponseFleeActive) && recollectionDefenseFleeRequested
                 && recollectionDefenseRetreatUnavailableUntilMs <= (sapi?.World?.ElapsedMilliseconds ?? 0L)
                 && (recollectionDefenseFleeHoldTimer > 0f
@@ -3675,11 +4038,13 @@ namespace CompanionsMod
             double stormCombatAnchorRadius = !stormDefense ? 0d
                 : stormOwnerJoined ? 5.0d : 3.5d;
             Vec3d combatLocalAnchor = stormDefense ? stormCombatAnchor
+                : ownerDefenseMode ? null
                 : escort && ownerEnt != null && ownerEnt.Pos.Dimension == entity.Pos.Dimension
                     && entity.Pos.XYZ.DistanceTo(ownerEnt.Pos.XYZ) <= 30d
                         ? ownerEnt.Pos.XYZ
                 : recollectionDefense ? combatSessionDefenseAnchor : null;
             double combatLocalAnchorRadius = stormDefense ? stormCombatAnchorRadius
+                : ownerDefenseMode ? 0d
                 : escort && combatLocalAnchor != null ? 14d
                 : recollectionDefense && combatLocalAnchor != null ? 6d : 0d;
             // La posición del dueño puede cambiar mientras se ejecuta una ruta A* ya
@@ -3732,7 +4097,20 @@ namespace CompanionsMod
                     // aproximación/posición de tiro sigue anclada al radio de 5 bloques.
                     if (stormOwnerJoined)
                         foe = FindNearestCombatTarget(ownerEnt.Pos.XYZ, 14f, 6f, 0f, null,
-                            out approachStand, out approachPath, combatLocalAnchor, combatLocalAnchorRadius);
+                            out approachStand, out approachPath, combatLocalAnchor, combatLocalAnchorRadius,
+                            forcedPreferredTarget: ownerDefenseMode ? ownerDefenseThreat : null);
+                }
+                else if (ownerDefenseMode)
+                {
+                    // Centrar la búsqueda en el agresor del dueño permite que el compañero
+                    // lo encuentre aunque esté en el borde de su radio de asistencia. El
+                    // límite se mantiene acotado a 28 bloques, sin ampliar el A* general.
+                    double separation = entity.Pos.XYZ.DistanceTo(ownerDefenseThreat.Pos.XYZ);
+                    float pursuitDistance = (float)Math.Min(28d, Math.Max(3d, separation + 1.5d));
+                    foe = FindNearestCombatTarget(ownerDefenseThreat.Pos.XYZ, 4f, 4f,
+                        pursuitDistance, null, out approachStand, out approachPath,
+                        combatLocalAnchor, combatLocalAnchorRadius,
+                        forcedPreferredTarget: ownerDefenseThreat);
                 }
                 else
                 {
@@ -4120,6 +4498,27 @@ namespace CompanionsMod
                 }
             }
 
+            // La agresión contra el dueño obliga a defenderlo incluso si este compañero
+            // ya estaba ejecutando una huida por otro perfil. Convertir Flee→Combat de
+            // forma explícita evita el empate de prioridad 20/20 del coordinador. La
+            // retirada médica por salud baja ya se ejecutó antes de entrar en TryFight.
+            if (ownerDefenseMode)
+            {
+                recollectionDefenseFleeRequested = false;
+                recollectionDefenseFleeHoldTimer = 0f;
+                if (fleeing)
+                {
+                    CompleteSurvivalLearningObservation(DecisionLearningAction.Flee,
+                        DecisionLearningOutcome.Interrupted);
+                    fleeing = false;
+                    fleeTimer = 0f;
+                    fleeThreatEntityId = 0L;
+                    StopNav();
+                    LogCd("owner-defense-preempts-flee", 3f,
+                        "el agresor del dueño tiene prioridad; cancelo la huida normal y cambio a defensa activa");
+                }
+            }
+
             // Si el hostil acaba de entrar en la burbuja de seis bloques, la defensa
             // cercana puede cambiar de huida a combate. Combat y Flee comparten prioridad,
             // por lo que liberamos explícitamente Flee antes de solicitar el nuevo turno.
@@ -4147,9 +4546,14 @@ namespace CompanionsMod
                 // una subacción y no debe reclamar el coordinador ni desplazar al padre.
                 if (!stormDefense)
                 {
-                    if (!TaskCoordinatorTryClaim(AutonomyIntent.Combat, damageResponse
-                        ? "daño hostil confirmado; interrumpir el trabajo y defenderse"
-                        : "hostil alcanzable; iniciar defensa")) return false;
+                    bool transferredOwnerDefense = ownerDefenseMode
+                        && coordinatedTaskOwner == AutonomyIntent.Flee
+                        && TaskCoordinatorTransferFleeToCombat(
+                            "el atacante dañó al dueño; defensa del propietario prevalece sobre la huida normal");
+                    if (!transferredOwnerDefense
+                        && !TaskCoordinatorTryClaim(AutonomyIntent.Combat, damageResponse
+                            ? "daño hostil confirmado; interrumpir el trabajo y defenderse"
+                            : "hostil alcanzable; iniciar defensa")) return false;
                     RecordAutonomyIntent(AutonomyIntent.Combat);
                 }
             }
@@ -4712,7 +5116,7 @@ namespace CompanionsMod
             CombatLineOfSightResult meleeLine = TraceMeleeLineOfSightFrom(
                 entity.Pos.XYZ, foe, out Entity meleeInterceptor);
             SetCombatLearningPending(foe, DecisionLearningAction.Melee,
-                dist, meleeLine != CombatLineOfSightResult.Blocked);
+                dist, meleeLine == CombatLineOfSightResult.Clear);
             CancelBowDraw();
             CancelStoneCharge();
             bowFiringStand = null;
@@ -4740,6 +5144,23 @@ namespace CompanionsMod
             bool canStrikeHostileInterceptor = meleeLine == CombatLineOfSightResult.HostileIntercepted
                 && meleeInterceptor != null
                 && CombatMeleeBodyDistance(meleeInterceptor, meleeInterceptorDistance) <= 2.4d;
+            if (meleeLine == CombatLineOfSightResult.HostileIntercepted
+                && meleeInterceptor != null && !canStrikeHostileInterceptor)
+            {
+                // Un hostil delante no es una pared ni invalida el acceso al objetivo.
+                // Si todavía está fuera de alcance, conservar la aproximación existente
+                // (o avanzar hacia el objetivo) y reevaluar; nunca lanzar la búsqueda de
+                // flancos A* por la mera presencia de esa entidad.
+                bool reachedExistingApproach = approachStand != null
+                    && entity.Pos.XYZ.DistanceTo(approachStand) <= 0.20d;
+                if (approachStand != null && !reachedExistingApproach)
+                    GoToCombatApproach(approachStand, approachPath, 0.08f, combatSearchGuardCenter);
+                else if (!navigating || navTarget == null)
+                    GoTo(meleeInterceptor.Pos.XYZ, FightSpeed, 1.5f, 1.5, combatPrecision: true);
+                LogCd("combat-melee-hostile-interceptor-approaching-" + meleeInterceptor.EntityId, 3f,
+                    "hostil " + meleeInterceptor.Code + " ocupa el corredor melee, pero aún está fuera de alcance; conservo/continúo la aproximación sin marcar WorldBlocked ni buscar otro flanco");
+                return true;
+            }
             if ((flightCanStrikeMelee && CombatMeleeBodyDistance(foe, dist) <= 2.4d)
                 || canStrikeHostileInterceptor)
             {
@@ -4848,6 +5269,9 @@ namespace CompanionsMod
                         float ap = CompanionCompat.AttackPower(weapon);
                         dmg = ap > 0 ? ap : 0.5f;
                         tier = CompanionCompat.WeaponDamageTier(weapon);
+                        // Bonificación exclusiva del daño de armas melee ejecutado por
+                        // el compañero. No se aplica a jugadores, puños ni proyectiles.
+                        dmg *= 1.10f;
                     }
                     EntityBehaviorHealth targetHealth = meleeAttackTarget.GetBehavior<EntityBehaviorHealth>();
                     float targetHealthBefore = targetHealth?.Health ?? -1f;
@@ -5693,6 +6117,9 @@ namespace CompanionsMod
 
         void StopNavForHealthThreatReplan()
         {
+            plannedWaterDestinationActive = false;
+            plannedWaterTraversalGraceUntilMs = 0L;
+            waterWaypointValidationAtMs = 0L;
             // Variante deliberadamente acotada de StopNav: sustituye solo la ruta, pero
             // conserva retreating, healthRetreatFor y el propietario HealthRetreat.
             if (ShouldPreserveGuardCombatClimbTransition()) return;
@@ -6029,7 +6456,7 @@ namespace CompanionsMod
         Entity FindNearestCombatTarget(Vec3d center, float horRange, float vertRange, float maxDistance3D,
             BlockPos guardCenter, out Vec3d approachStand, out List<PathStep> approachPath,
             Vec3d localCenter = null, double localRadius = 0d,
-            bool movingGuardDetectionRadius = false)
+            bool movingGuardDetectionRadius = false, Entity forcedPreferredTarget = null)
         {
             // Separar el centro del radar de la restricción espacial de A*. Para el
             // Guardia normal la detección es móvil desde entity.Pos y no se intersecta
@@ -6162,6 +6589,16 @@ namespace CompanionsMod
                     nearby = expanded.ToArray();
                 }
             }
+            if (forcedPreferredTarget != null && forcedPreferredTarget.Alive
+                && IsHostile(forcedPreferredTarget)
+                && (nearby == null || Array.FindIndex(nearby,
+                    e => e?.EntityId == forcedPreferredTarget.EntityId) < 0))
+            {
+                var forcedCandidates = nearby == null
+                    ? new List<Entity>(1) : new List<Entity>(nearby);
+                forcedCandidates.Add(forcedPreferredTarget);
+                nearby = forcedCandidates.ToArray();
+            }
             if (nearby == null || nearby.Length == 0) return null;
 
             // El bloqueo de cambios solo se aplica si el foco pospuesto sigue siendo
@@ -6189,7 +6626,8 @@ namespace CompanionsMod
             Entity secondNearestCandidate = null;
             double nearestDistance = double.MaxValue;
             double secondNearestDistance = double.MaxValue;
-            if (lockedTargetId == 0L && urgentRecentAttacker == null && deferredTarget == null
+            if (forcedPreferredTarget == null && lockedTargetId == 0L
+                && urgentRecentAttacker == null && deferredTarget == null
                 && HasDecisionLearningExperience(DecisionLearningDomain.Combat,
                     DecisionLearningAction.CombatTargetPriority))
             {
@@ -6252,6 +6690,12 @@ namespace CompanionsMod
                 && currentLockForSort.Alive && IsHostile(currentLockForSort);
             Array.Sort(nearby, (a, b) =>
             {
+                if (forcedPreferredTarget != null)
+                {
+                    bool aForced = a?.EntityId == forcedPreferredTarget.EntityId;
+                    bool bForced = b?.EntityId == forcedPreferredTarget.EntityId;
+                    if (aForced != bForced) return aForced ? -1 : 1;
+                }
                 if (urgentRecentAttacker != null)
                 {
                     bool aRecent = a?.EntityId == urgentRecentAttacker.EntityId;
@@ -6941,13 +7385,16 @@ namespace CompanionsMod
         double CombatShotDistance(Vec3d shooterFeet, Entity target, bool stone) =>
             stone ? StoneShotDistance(shooterFeet, target) : BowShotDistance(shooterFeet, target);
 
+        const double StoneMaximumShotRange = 15.0d;
+
         bool IsCombatShotRangeValid(double distance, bool stone, bool flyingTarget, double meleeSwitchDistance)
         {
             double minimum = stone ? Math.Max(5.5d, meleeSwitchDistance + 1.0d)
                 : (flyingTarget ? 1.5d : meleeSwitchDistance);
-            // Igual que el arco: el alcance no se recorta por una distancia fija del mod.
-            // La velocidad/gravedad del Throwable determinan el alcance físico efectivo.
-            return distance > minimum;
+            // Las piedras tienen un límite táctico propio; los arcos conservan su
+            // alcance sin tope fijo. Todas las rutas de selección/carga/liberación
+            // pasan por esta validación compartida.
+            return distance > minimum && (!stone || distance <= StoneMaximumShotRange);
         }
 
         void GoToCombatApproach(Vec3d stand, List<PathStep> confirmedRoute,
@@ -6994,7 +7441,7 @@ namespace CompanionsMod
         bool IsHostileCombatInterceptor(Entity candidate)
         {
             if (candidate == null || !candidate.Alive || candidate == entity
-                || candidate is EntityPlayer || candidate is IProjectile
+                || candidate is IProjectile
                 || candidate.Code == null || candidate.World != entity?.World
                 || entity?.Pos == null || candidate.Pos.Dimension != entity.Pos.Dimension)
                 return false;
@@ -7038,9 +7485,127 @@ namespace CompanionsMod
         }
 
         /// <summary>
-        /// Comprueba melee contra varios puntos de la caja del objetivo. Si el objetivo
-        /// no es visible pero un hostil ocupa uno de los corredores, se devuelve esa
-        /// intercepción para que TryFight pueda golpearlo sin cambiar el foco táctico.
+        /// Comprueba un corredor melee concreto. A diferencia del raycast de selección
+        /// vanilla, también examina las cajas de selección de todos los hostiles cercanos:
+        /// la entidad interpuesta no desaparece de la clasificación cuando el raycast
+        /// devuelve primero un bloque o cambia la entidad seleccionada entre ticks.
+        /// Un bloque solo gana si su impacto está antes del hostil.
+        /// </summary>
+        CombatLineOfSightResult TraceMeleeRayFrom(Vec3d shooterFeet, Entity target,
+            Vec3d aimPoint, Entity[] corridorHostiles, out Entity hostileInterceptor)
+        {
+            hostileInterceptor = null;
+            if (shooterFeet == null || target == null || !target.Alive
+                || aimPoint == null || sapi?.World == null || entity?.Pos == null)
+                return CombatLineOfSightResult.Blocked;
+
+            Vec3d origin = new Vec3d(shooterFeet.X,
+                shooterFeet.Y + entity.LocalEyePos.Y, shooterFeet.Z);
+            BlockSelection blockHit = null;
+            EntitySelection entityHit = null;
+            sapi.World.RayTraceForSelection(origin, aimPoint, ref blockHit, ref entityHit,
+                null, hitEntity => hitEntity != entity);
+
+            double targetEntry = 1d;
+            if (!TryGetEntitySegmentEntry(origin, aimPoint, target, out targetEntry))
+            {
+                if (entityHit?.Entity == target) targetEntry = 1d;
+                else return CombatLineOfSightResult.Blocked;
+            }
+
+            // HitPosition es local a BlockSelection.Position. Convertirlo a espacio
+            // mundial y proyectarlo sobre el segmento para poder ordenar correctamente
+            // bloque, hostil interpuesto y objetivo. Si el API no entrega punto de impacto,
+            // se usa el centro del bloque como estimación conservadora.
+            double blockEntry = double.MaxValue;
+            if (blockHit?.Position != null)
+            {
+                Vec3d hitLocal = blockHit.HitPosition;
+                Vec3d blockWorldHit = hitLocal != null
+                    ? new Vec3d(blockHit.Position.X + hitLocal.X,
+                        blockHit.Position.Y + hitLocal.Y,
+                        blockHit.Position.Z + hitLocal.Z)
+                    : new Vec3d(blockHit.Position.X + 0.5d,
+                        blockHit.Position.Y + 0.5d,
+                        blockHit.Position.Z + 0.5d);
+                blockEntry = SegmentParameter(origin, aimPoint, blockWorldHit);
+            }
+
+            double neutralEntityEntry = double.MaxValue;
+            Entity selectedEntity = entityHit?.Entity;
+            if (selectedEntity != null && selectedEntity != target
+                && !IsHostileCombatInterceptor(selectedEntity))
+            {
+                neutralEntityEntry = TryGetEntitySegmentEntry(origin, aimPoint, selectedEntity,
+                    out double selectedEntry)
+                    ? selectedEntry
+                    // El raycast ya confirmó que esta entidad fue seleccionada en el
+                    // corredor. Usar su proyección como respaldo si la caja de selección
+                    // devuelta por un mod no coincide con la caja que trazó el motor.
+                    : SegmentParameter(origin, aimPoint, selectedEntity.Pos.XYZ);
+            }
+
+            Entity nearestHostile = null;
+            double nearestHostileEntry = double.MaxValue;
+            if (corridorHostiles != null)
+            {
+                foreach (Entity candidate in corridorHostiles)
+                {
+                    if (candidate == null || candidate == target || !candidate.Alive
+                        || !IsHostileCombatInterceptor(candidate)) continue;
+                    if (!TryGetEntitySegmentEntry(origin, aimPoint, candidate,
+                        out double candidateEntry)) continue;
+
+                    // Un hostil que solo queda detrás del objetivo no intercepta el golpe.
+                    if (candidateEntry >= targetEntry - 0.0001d
+                        || candidateEntry >= blockEntry
+                        || candidateEntry >= neutralEntityEntry
+                        || candidateEntry >= nearestHostileEntry)
+                        continue;
+
+                    nearestHostile = candidate;
+                    nearestHostileEntry = candidateEntry;
+                }
+            }
+
+            // entityHit puede contener un hostil que no haya entrado en la consulta
+            // espacial por límites de chunk/caja; conservarlo como respaldo geométrico.
+            if (selectedEntity != null && selectedEntity != target
+                && IsHostileCombatInterceptor(selectedEntity))
+            {
+                double selectedHostileEntry = TryGetEntitySegmentEntry(origin, aimPoint,
+                    selectedEntity, out double geometricSelectedEntry)
+                    ? geometricSelectedEntry
+                    // Respaldo para hostiles cuyos mods alteran la caja de selección:
+                    // si el raycast los seleccionó, su centro proyectado permite ordenar
+                    // el impacto frente al bloque sin perder la clasificación hostil.
+                    : SegmentParameter(origin, aimPoint, selectedEntity.Pos.XYZ);
+                if (selectedHostileEntry < targetEntry - 0.0001d
+                    && selectedHostileEntry < blockEntry
+                    && selectedHostileEntry < neutralEntityEntry
+                    && selectedHostileEntry < nearestHostileEntry)
+                {
+                    nearestHostile = selectedEntity;
+                    nearestHostileEntry = selectedHostileEntry;
+                }
+            }
+
+            if (nearestHostile != null)
+            {
+                hostileInterceptor = nearestHostile;
+                return CombatLineOfSightResult.HostileIntercepted;
+            }
+
+            if (targetEntry < blockEntry && targetEntry < neutralEntityEntry)
+                return CombatLineOfSightResult.Clear;
+
+            return CombatLineOfSightResult.Blocked;
+        }
+
+        /// <summary>
+        /// Comprueba melee contra varios puntos de la caja del objetivo. Cada corredor
+        /// usa intersección geométrica contra todos los hostiles próximos, no solo la
+        /// entidad que el selector de raycast haya devuelto como primera.
         /// </summary>
         CombatLineOfSightResult TraceMeleeLineOfSightFrom(Vec3d shooterFeet, Entity target,
             out Entity hostileInterceptor)
@@ -7050,41 +7615,52 @@ namespace CompanionsMod
                 return CombatLineOfSightResult.Blocked;
 
             Cuboidf box = target.SelectionBox;
-            bool moddedTarget = !string.Equals(target.Code?.Domain, "game", StringComparison.OrdinalIgnoreCase);
-            bool nonStandardBody = moddedTarget || IsFlyingCombatTarget(target)
-                || box.X2 - box.X1 > 0.95f || box.Z2 - box.Z1 > 0.95f
-                || box.Y2 - box.Y1 > 2.2f;
-            if (!nonStandardBody)
-            {
-                Vec3d aimPoint = target.Pos.XYZ.Add(0, target.SelectionBox.Y2 * 0.55, 0);
-                return TraceCombatRayFrom(shooterFeet, target, aimPoint, out hostileInterceptor);
-            }
-
+            double centerX = (box.X1 + box.X2) * 0.5;
             double centerY = (box.Y1 + box.Y2) * 0.5;
+            double centerZ = (box.Z1 + box.Z2) * 0.5;
             var aimOffsets = new List<Vec3d>
             {
-                new Vec3d((box.X1 + box.X2) * 0.5, centerY, (box.Z1 + box.Z2) * 0.5),
-                new Vec3d((box.X1 + box.X2) * 0.5, box.Y1 + (box.Y2 - box.Y1) * 0.28, (box.Z1 + box.Z2) * 0.5),
-                new Vec3d((box.X1 + box.X2) * 0.5, box.Y1 + (box.Y2 - box.Y1) * 0.72, (box.Z1 + box.Z2) * 0.5)
+                new Vec3d(centerX, centerY, centerZ),
+                new Vec3d(centerX, box.Y1 + (box.Y2 - box.Y1) * 0.28, centerZ),
+                new Vec3d(centerX, box.Y1 + (box.Y2 - box.Y1) * 0.72, centerZ)
             };
-            if (box.X2 - box.X1 > 1.0f)
+
+            if (box.X2 - box.X1 > 0.95f)
             {
-                aimOffsets.Add(new Vec3d(box.X1 * 0.75 + box.X2 * 0.25, centerY, (box.Z1 + box.Z2) * 0.5));
-                aimOffsets.Add(new Vec3d(box.X1 * 0.25 + box.X2 * 0.75, centerY, (box.Z1 + box.Z2) * 0.5));
+                aimOffsets.Add(new Vec3d(box.X1 * 0.75 + box.X2 * 0.25, centerY, centerZ));
+                aimOffsets.Add(new Vec3d(box.X1 * 0.25 + box.X2 * 0.75, centerY, centerZ));
             }
-            if (box.Z2 - box.Z1 > 1.0f)
+            if (box.Z2 - box.Z1 > 0.95f)
             {
-                aimOffsets.Add(new Vec3d((box.X1 + box.X2) * 0.5, centerY, box.Z1 * 0.75 + box.Z2 * 0.25));
-                aimOffsets.Add(new Vec3d((box.X1 + box.X2) * 0.5, centerY, box.Z1 * 0.25 + box.Z2 * 0.75));
+                aimOffsets.Add(new Vec3d(centerX, centerY, box.Z1 * 0.75 + box.Z2 * 0.25));
+                aimOffsets.Add(new Vec3d(centerX, centerY, box.Z1 * 0.25 + box.Z2 * 0.75));
             }
+
+            Vec3d corridorOrigin = new Vec3d(shooterFeet.X,
+                shooterFeet.Y + entity.LocalEyePos.Y, shooterFeet.Z);
+            Vec3d centerAimPoint = target.Pos.XYZ.Add(centerX, centerY, centerZ);
+            double corridorDx = centerAimPoint.X - corridorOrigin.X;
+            double corridorDy = centerAimPoint.Y - corridorOrigin.Y;
+            double corridorDz = centerAimPoint.Z - corridorOrigin.Z;
+            double corridorHorizontalRange = Math.Sqrt(corridorDx * corridorDx
+                + corridorDz * corridorDz) * 0.5d + 2.5d;
+            double corridorVerticalRange = Math.Abs(corridorDy) * 0.5d + 2.5d;
+            Vec3d corridorMidpoint = new Vec3d(
+                (corridorOrigin.X + centerAimPoint.X) * 0.5d,
+                (corridorOrigin.Y + centerAimPoint.Y) * 0.5d,
+                (corridorOrigin.Z + centerAimPoint.Z) * 0.5d);
+            Entity[] corridorHostiles = sapi?.World?.GetEntitiesAround(corridorMidpoint,
+                (float)Math.Max(2.5d, corridorHorizontalRange),
+                (float)Math.Max(2.5d, corridorVerticalRange),
+                candidate => candidate != target && IsHostileCombatInterceptor(candidate));
 
             Entity bestInterceptor = null;
             double bestDistanceSq = double.MaxValue;
             foreach (Vec3d offset in aimOffsets)
             {
                 Vec3d aimPoint = target.Pos.XYZ.Add(offset.X, offset.Y, offset.Z);
-                CombatLineOfSightResult result = TraceCombatRayFrom(shooterFeet, target,
-                    aimPoint, out Entity interceptor);
+                CombatLineOfSightResult result = TraceMeleeRayFrom(shooterFeet, target,
+                    aimPoint, corridorHostiles, out Entity interceptor);
                 if (result == CombatLineOfSightResult.Clear)
                     return CombatLineOfSightResult.Clear;
                 if (result != CombatLineOfSightResult.HostileIntercepted || interceptor == null)
@@ -7103,6 +7679,66 @@ namespace CompanionsMod
                 return CombatLineOfSightResult.HostileIntercepted;
             }
             return CombatLineOfSightResult.Blocked;
+        }
+
+        double SegmentParameter(Vec3d start, Vec3d end, Vec3d point)
+        {
+            double dx = end.X - start.X;
+            double dy = end.Y - start.Y;
+            double dz = end.Z - start.Z;
+            double lengthSq = dx * dx + dy * dy + dz * dz;
+            if (lengthSq <= 1e-10d) return 0d;
+            double t = ((point.X - start.X) * dx + (point.Y - start.Y) * dy
+                + (point.Z - start.Z) * dz) / lengthSq;
+            return Math.Max(0d, Math.Min(1d, t));
+        }
+
+        bool TryGetEntitySegmentEntry(Vec3d start, Vec3d end, Entity candidate,
+            out double entry)
+        {
+            entry = double.MaxValue;
+            if (start == null || end == null || candidate?.Pos == null
+                || candidate.SelectionBox == null) return false;
+
+            Cuboidf box = candidate.SelectionBox;
+            const double corridorEpsilon = 0.06d;
+            double minX = candidate.Pos.X + box.X1 - corridorEpsilon;
+            double minY = candidate.Pos.Y + box.Y1 - corridorEpsilon;
+            double minZ = candidate.Pos.Z + box.Z1 - corridorEpsilon;
+            double maxX = candidate.Pos.X + box.X2 + corridorEpsilon;
+            double maxY = candidate.Pos.Y + box.Y2 + corridorEpsilon;
+            double maxZ = candidate.Pos.Z + box.Z2 + corridorEpsilon;
+
+            double tMin = 0d;
+            double tMax = 1d;
+            if (!ClipSegmentAxis(start.X, end.X - start.X, minX, maxX,
+                    ref tMin, ref tMax)
+                || !ClipSegmentAxis(start.Y, end.Y - start.Y, minY, maxY,
+                    ref tMin, ref tMax)
+                || !ClipSegmentAxis(start.Z, end.Z - start.Z, minZ, maxZ,
+                    ref tMin, ref tMax)) return false;
+
+            entry = Math.Max(0d, tMin);
+            return tMax >= entry && entry <= 1d;
+        }
+
+        bool ClipSegmentAxis(double origin, double delta, double minimum, double maximum,
+            ref double tMin, ref double tMax)
+        {
+            if (Math.Abs(delta) <= 1e-10d)
+                return origin >= minimum && origin <= maximum;
+
+            double t1 = (minimum - origin) / delta;
+            double t2 = (maximum - origin) / delta;
+            if (t1 > t2)
+            {
+                double swap = t1;
+                t1 = t2;
+                t2 = swap;
+            }
+            tMin = Math.Max(tMin, t1);
+            tMax = Math.Min(tMax, t2);
+            return tMax >= tMin;
         }
 
         bool HasMeleeLineOfSightFrom(Vec3d shooterFeet, Entity target)
@@ -7556,6 +8192,8 @@ namespace CompanionsMod
         bool CanStoneTrajectoryReachFrom(Vec3d shooterFeet, Entity target)
         {
             if (target == null || !target.Alive || shooterFeet == null) return false;
+            if (!IsCombatShotRangeValid(StoneShotDistance(shooterFeet, target), true,
+                IsFlyingCombatTarget(target), GroundMeleeSwitchDistance)) return false;
             ItemSlot stoneSlot = FindStoneSlot();
             CollectibleBehaviorThrowable throwable = GetThrowableBehavior(stoneSlot?.Itemstack?.Collectible);
             if (throwable == null) return false;
@@ -8377,8 +9015,13 @@ namespace CompanionsMod
 
         bool IsHostile(Entity e)
         {
-            if (e == null || !e.Alive || e is EntityPlayer || e is IProjectile || e.Code == null)
+            if (e == null || !e.Alive || e is IProjectile || e.Code == null)
                 return false;
+
+            // Los jugadores siguen excluidos por defecto. Solo entran en la lista de
+            // objetivos si este compañero concreto registró que ese jugador dañó a su dueño.
+            bool retaliatoryHostile = comp?.IsRetaliatoryHostile(e) == true;
+            if (e is EntityPlayer && !retaliatoryHostile) return false;
 
             // IsCreature filtra props y proyectiles, pero varios mods implementan sus
             // NPC/agentes hostiles como Entity viva sin activar esa bandera. Una regla
@@ -8388,7 +9031,6 @@ namespace CompanionsMod
             bool hostileByConfiguredCode = CompanionHostiles.IsHostileCode(e.Code);
             bool explicitlyConfiguredNonCreature = !e.IsCreature
                 && CompanionHostiles.IsExplicitHostileCode(e.Code);
-            bool retaliatoryHostile = comp?.IsRetaliatoryHostile(e) == true;
             if (!e.IsCreature && !explicitlyConfiguredNonCreature && !retaliatoryHostile)
                 return false;
 
@@ -12496,7 +13138,9 @@ namespace CompanionsMod
             BlockPos requiredRadiusCenter, System.Func<Vec3d, bool> standFilter, double pathTolerance,
             out List<PathStep> confirmedPath, bool rejectEmptyPathOutsideArrival = false,
             bool allowAlreadyReachedStand = false, bool requireDifferentStartNodeAsGoal = false,
-            double? goalHeightToleranceOverride = null, int pathExpansionLimit = 0)
+            double? goalHeightToleranceOverride = null, int pathExpansionLimit = 0,
+            System.Func<List<PathStep>, bool> pathFilter = null,
+            SkinPathSearchBudget sharedPathBudget = null)
         {
             confirmedPath = null;
             PrepNav();
@@ -12542,11 +13186,32 @@ namespace CompanionsMod
                 }
 
                 blockedCells.Clear();
+                int requestedExpansionLimit = pathExpansionLimit > 0 ? pathExpansionLimit : MaxExpand;
+                NavSearchStats pathStats = null;
+                if (sharedPathBudget != null)
+                {
+                    if (sharedPathBudget.RemainingExpansions <= 0) break;
+                    requestedExpansionLimit = Math.Min(requestedExpansionLimit,
+                        sharedPathBudget.RemainingExpansions);
+                    pathStats = new NavSearchStats();
+                }
                 List<PathStep> route = FindPath(me, candidate.stand, pathTolerance,
-                    pathExpansionLimit > 0 ? pathExpansionLimit : MaxExpand, null,
+                    requestedExpansionLimit, pathStats,
                     requireDifferentStartNodeAsGoal, null, goalHeightToleranceOverride);
+                if (sharedPathBudget != null && pathStats != null)
+                    sharedPathBudget.RemainingExpansions = Math.Max(0,
+                        sharedPathBudget.RemainingExpansions - pathStats.Expanded);
                 if (route != null)
                 {
+                    // Filtros específicos de una tarea (p. ej. el espacio corporal
+                    // durante el desollado) pueden invalidar una ruta antes de ejecutarla.
+                    // La búsqueda de terreno sigue siendo común y no cambia su grafo.
+                    if (pathFilter != null && !pathFilter(route))
+                    {
+                        if (++tested >= Math.Max(1, maxPathChecks)) break;
+                        continue;
+                    }
+
                     // Para Guardia/Trabajo, una ruta vacía no confirma el acceso si
                     // la posición continua aún está fuera del umbral real de TrySkin.
                     // Se prueba otro punto adyacente en lugar de suspender la patrulla
@@ -12882,6 +13547,8 @@ namespace CompanionsMod
 
         void StopNav()
         {
+            plannedWaterDestinationActive = false;
+            plannedWaterTraversalGraceUntilMs = 0L;
             // Una tarea superior cancela también una búsqueda de posiciones de combate
             // aún sin ruta ejecutable; no debe sobrevivir a un cambio de propietario.
             combatPositionSearch = null;
@@ -12890,7 +13557,7 @@ namespace CompanionsMod
             // Si otra interrupción legítima cancela el recorrido acuático, limpiar sus
             // metadatos junto con la ruta compartida. WaterEscape permanece activo y
             // el coordinador puede solicitar una ruta nueva desde la posición real.
-            if (waterEscapeRouteActive || waterExitSearchActive)
+            if (waterEscapeRouteActive || waterEscapeSearchActive)
             {
                 waterEscapeRouteActive = false;
                 waterAscendPulseCooldown = 0f;
@@ -12941,6 +13608,9 @@ namespace CompanionsMod
             skinSuspendedForStorage = false;
             skinSuspendedByPriority = false;
             skinPriorityTaskResumed = false;
+            skinAccessNeedsRevalidation = false;
+            skinResumeAccessRetryTimer = 0f;
+            skinResumeAccessFailures = 0;
         }
 
         void ResetJob()

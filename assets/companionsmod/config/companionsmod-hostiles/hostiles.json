@@ -58,6 +58,20 @@
       ]
     },
     {
+      "_mod": "Goblin Horde 1.0.0 (dominio goblinhorde): goblins (todos los rangos), orcos, ogros, bestias compañeras y líderes de manada. Todas sus tareas de combate apuntan al jugador y usan la selección de objetivos vanilla. Los patrones son explícitos para no incluir los proyectiles y la trampa del mod (bola, bolt, chainball, dart, harpoon, leadball, ogrerock, snare, throwingaxe), que no son criaturas.",
+      "match": [
+        "goblinhorde:goblin-*",
+        "goblinhorde:orc-*",
+        "goblinhorde:ogrecarrier-*",
+        "goblinhorde:ogrechainer-*",
+        "goblinhorde:ogrecommon-*",
+        "goblinhorde:ogreflinger-*",
+        "goblinhorde:ogrehurler-*",
+        "goblinhorde:companion-*",
+        "goblinhorde:packleader-*"
+      ]
+    },
+    {
       "_mod": "Eldritch Monsters 2.8.0 (dominio eldritchmonsters): hollow, stalker, widow alpha, unstable y wraith.",
       "match": [
         "eldritchmonsters:monster*",
