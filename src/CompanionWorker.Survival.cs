@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Vintagestory.API.Common;
 using Vintagestory.API.Common.Entities;
 using Vintagestory.API.MathTools;
+using Vintagestory.API.Server;
 using Vintagestory.GameContent;
 
 namespace CompanionsMod
@@ -115,6 +116,11 @@ namespace CompanionsMod
                             ResetWaterExitRetryState();
                             waterEscapeRetryTimer = 0f;
                         }
+                        // WaterEscape conserva la navegación y la propiedad de emergencia,
+                        // pero una herida crítica no debe esperar a tocar tierra para usar
+                        // medicina. TryHeal trata esta curación como subacción del dueño
+                        // WaterEscape y solo la permite bajo el umbral médico crítico.
+                        TryHealSafely("WaterEscape");
                         BeginSurvivalLearningObservation(DecisionLearningAction.SurvivalWaterEscape);
                         TickSurvivalLearningMaintenance();
                         TickWaterEscapeNavigation(dt);
@@ -244,15 +250,23 @@ namespace CompanionsMod
                     if (bedTrip && !ShouldPrioritizeNightSleep(order, escortMode))
                         CancelSleepState("el viaje a la cama dejó de ser aplicable", wakeCommittedSleep: false);
 
-                    Entity recentDamageThreat = FindNearestRecentDamageThreatForDefense();
-                    Entity ownerDefenseThreat = comp?.GetOwnerDefenseThreat();
+                    bool followOrderMode = IsFollowOwnerProfile();
+                    bool followHasCombatKit = !followOrderMode || HasUsableCombatKit();
+                    double followDefenseRadius = followOrderMode
+                        ? FollowDefenseRadius : CombatDamageResponseRadius;
+                    Entity recentDamageThreat = followHasCombatKit
+                        ? FindNearestRecentDamageThreatForDefense(followDefenseRadius) : null;
+                    Entity ownerDefenseOwner = followOrderMode
+                        ? (sapi?.World?.PlayerByUid(comp.OwnerUid) as IServerPlayer)?.Entity
+                        : null;
+                    Entity ownerDefenseThreat = followOrderMode
+                        ? comp?.GetOwnerDefenseThreat(ownerDefenseOwner, FollowDefenseRadius)
+                        : comp?.GetOwnerDefenseThreat();
                     Entity damageResponseThreat = ownerDefenseThreat ?? recentDamageThreat;
-                    bool ownerDefenseResponse = ownerDefenseThreat != null;
-                    bool damageResponsePending = damageResponseThreat != null
-                        || damageResponseCombatActive || damageResponseFleeActive;
-                    if (damageResponsePending)
-                        BeginDamageResponseLearning(damageResponseThreat);
+                    bool ownerDefenseResponse = ownerDefenseThreat != null && followHasCombatKit;
 
+                    // La prioridad médica se resuelve antes de limpiar una huida antigua
+                    // o solicitar combate. Así la nueva orden Follow no retrasa curación.
                     if (TickHealthRetreat())
                     {
                         RecordAutonomyIntent(AutonomyIntent.HealthRetreat);
@@ -261,6 +275,58 @@ namespace CompanionsMod
                     if (ownerDefenseResponse && (sleeping || bedTrip))
                         CancelSleepState("el dueño recibió un ataque; despierto para defenderlo",
                             wakeCommittedSleep: true);
+
+                    if (followOrderMode && (fleeing || damageResponseFleeActive
+                        || coordinatedTaskOwner == AutonomyIntent.Flee
+                        || (comp.Role == CompanionRole.Guardian && guardThreatRetreating)))
+                    {
+                        // Follow nunca conserva una sesión Flee ni una retirada táctica
+                        // heredada de Guardia/Escolta: limpia rutas/banderas antiguas y
+                        // vuelve a la proximidad del propietario.
+                        fleeing = false;
+                        fleeTimer = 0f;
+                        fleeThreatEntityId = 0L;
+                        damageResponseFleeActive = false;
+                        guardThreatRetreating = false;
+                        guardThreatEntityId = 0L;
+                        guardThreatRetreatSearch = null;
+                        guardThreatRetreatUnavailableEntityId = 0L;
+                        guardThreatRetreatUnavailableUntilMs = 0L;
+                        recollectionDefenseFleeRequested = false;
+                        recollectionDefenseFleeHoldTimer = 0f;
+                        CompleteSurvivalLearningObservation(DecisionLearningAction.Flee,
+                            DecisionLearningOutcome.Interrupted);
+                        SetHeld(null);
+                        StopNav();
+                        if (coordinatedTaskOwner == AutonomyIntent.Flee)
+                            TaskCoordinatorComplete(AutonomyIntent.Flee,
+                                "la orden Follow no utiliza huida general; retomo el seguimiento cercano");
+                    }
+
+                    if (followOrderMode && !followHasCombatKit)
+                    {
+                        // Follow sin arma no huye ni conserva una respuesta Combat/Flee zombi.
+                        // Si una pelea anterior quedó abierta al romperse/perderse el arma,
+                        // TryFight reutiliza su cierre normal y libera Combat para FollowOwner.
+                        damageResponseCombatActive = false;
+                        damageResponseFleeActive = false;
+                        if (fighting || bowDrawing || stoneCharging || combatTargetValidationPending
+                            || coordinatedTaskOwner == AutonomyIntent.Combat)
+                        {
+                            CancelBowDraw();
+                            CancelStoneCharge();
+                            combatTargetValidationPending = false;
+                            combatPositionSearch = null;
+                            combatTargetScanMissTargetId = 0L;
+                            combatTargetScanMissSinceMs = 0L;
+                            TryFight(damageResponse: true, preferredThreat: damageResponseThreat);
+                        }
+                    }
+
+                    bool damageResponsePending = followHasCombatKit && (damageResponseThreat != null
+                        || damageResponseCombatActive || damageResponseFleeActive);
+                    if (damageResponsePending)
+                        BeginDamageResponseLearning(damageResponseThreat);
                     EntityBehaviorHealth health = entity.GetBehavior<EntityBehaviorHealth>();
                     if (!retreating && health != null && health.MaxHealth > 0f
                         && health.Health / health.MaxHealth >= HealthRetreatResume)
@@ -277,10 +343,10 @@ namespace CompanionsMod
                         bool useCombatResponse = ownerDefenseResponse
                             ? hasCombatKit
                             : (!damageResponseFleeActive && hasCombatKit
-                                && (role == CompanionRole.Guardian || recollectionCloseDefense));
+                                && (role == CompanionRole.Guardian || followOrderMode || IsWorkCloseDefenseProfile()));
                         if (ownerDefenseResponse && !hasCombatKit)
                             LogCd("owner-defense-no-combat-kit", 8f,
-                                "el agresor del dueño está registrado como hostil, pero no tengo arma ni ataque a distancia utilizable; aplico la respuesta segura de retirada");
+                                "el agresor del dueño está registrado como hostil, pero no tengo arma ni ataque a distancia utilizable; mantengo Follow junto al dueño sin iniciar una persecución");
                         if (useCombatResponse)
                         {
                             if (TryFight(damageResponse: true, preferredThreat: damageResponseThreat))
@@ -289,7 +355,8 @@ namespace CompanionsMod
                                 return true;
                             }
                         }
-                        else if (TryFlee(dt, damageResponseThreat, preserveWorkState: true))
+                        else if (!followOrderMode
+                            && TryFlee(dt, damageResponseThreat, preserveWorkState: true))
                         {
                             RecordAutonomyIntent(AutonomyIntent.Flee);
                             return true;
@@ -315,7 +382,7 @@ namespace CompanionsMod
                     }
 
                     if ((role == CompanionRole.Guardian && (escortMode || order != CompanionOrder.Follow))
-                        || recollectionCloseDefense)
+                        || IsWorkCloseDefenseProfile())
                     {
                         if (TryFight())
                         {
@@ -337,7 +404,10 @@ namespace CompanionsMod
 
                     if (!nightRestPrecheckedCriticalTasks)
                     {
-                        if (TickRescueCompanion(dt))
+                        // Follow no se desvía para rescatar a terceros: su cometido es
+                        // permanecer junto al dueño. Se conserva recuperación ambiental
+                        // (caída/atrapamiento) como protección de supervivencia.
+                        if (!followOrderMode && TickRescueCompanion(dt))
                         {
                             RecordAutonomyIntent(AutonomyIntent.Rescue);
                             return true;
@@ -457,7 +527,7 @@ namespace CompanionsMod
                 {
                     float[] stormFeatures = BuildSurvivalLearningFeatures(
                         DecisionLearningAction.SurvivalMedicalCare);
-                    TryHeal();
+                    TryHealSafely("StormSafety");
                     healedNow = healedItemThisTick;
                     if (healedNow && stormFeatures != null)
                         RecordDecisionOutcome(stormFeatures, DecisionLearningOutcome.Success, 0f);
@@ -498,7 +568,7 @@ namespace CompanionsMod
                 features = BuildSurvivalLearningFeatures(DecisionLearningAction.SurvivalMedicalCare);
             }
 
-            TryHeal();
+            TryHealSafely("MedicalCare");
             if (healedItemThisTick && features != null)
                 RecordDecisionOutcome(features, DecisionLearningOutcome.Success, 0f);
         }
@@ -552,7 +622,20 @@ namespace CompanionsMod
                 || !attacker.Alive || attacker.Pos.Dimension != entity.Pos.Dimension
                 || !IsHostile(attacker)) return;
 
+            bool followOrderMode = IsFollowOwnerProfile();
+            if (followOrderMode && !HasUsableCombatKit())
+            {
+                // Follow sin equipo ofensivo no se convierte en Flee ni golpea con los
+                // puños; mantiene la proximidad al propietario y prioriza la curación.
+                damageResponseCombatActive = false;
+                damageResponseFleeActive = false;
+                LogCd("damage-response-follow-unarmed", 4f,
+                    "recibí daño durante Follow, pero no tengo arma utilizable; permanezco junto al dueño sin iniciar huida");
+                return;
+            }
+
             bool useCombatResponse = comp.Role == CompanionRole.Guardian
+                || followOrderMode
                 || (CompanionRoleRules.SupportsCloseWorkDefense(comp.Role)
                     && comp.Order == CompanionOrder.Work && comp.RecollectionCloseDefense);
             if (useCombatResponse)
@@ -577,7 +660,15 @@ namespace CompanionsMod
 
             // La agresión contra el dueño no es una amenaza de la que el NPC deba
             // huir según su rol de trabajo: activa defensa para cualquier rol/orden.
+            // Follow sin arma conserva la proximidad y no abre una sesión Combat vacía;
+            // la memoria del agresor queda registrada para cuando haya equipo utilizable.
             // La retirada por salud sigue teniendo prioridad en el coordinador.
+            if (IsFollowOwnerProfile() && !HasUsableCombatKit())
+            {
+                damageResponseCombatActive = false;
+                damageResponseFleeActive = false;
+                return;
+            }
             damageResponseCombatActive = true;
             damageResponseFleeActive = false;
             LogCd("owner-defense-response-pending", 2f,
@@ -952,7 +1043,7 @@ namespace CompanionsMod
         {
             long now = sapi?.World?.ElapsedMilliseconds ?? 0L;
             if (preservationHelpNoticeSent || now < preservationNextHelpNoticeAtMs) return;
-            if (TrySay("msg-trapped", 300f))
+            if (TrySayCritical("msg-trapped", 300f))
             {
                 preservationHelpNoticeSent = true;
                 SavePreservationState();

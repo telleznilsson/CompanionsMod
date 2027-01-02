@@ -70,10 +70,9 @@ namespace CompanionsMod
                 case AutonomyIntent.WaterEscape: return 4;
                 case AutonomyIntent.HealthRetreat: return 10;
                 case AutonomyIntent.NavigationRecovery: return 28;
-                // La tormenta preempta incluso un combate que estaba lejos del dueño:
-                // primero reunirse y después defender desde su burbuja. Combat tiene una
-                // excepción explícita para interrumpir StormSafety cuando detecta allí un
-                // objetivo alcanzable; Flee/HealthRetreat nunca pueden desplazarla.
+                // StormSafety conserva la propiedad durante reunión y defensa junto al
+                // dueño/refugio. Solo si tampoco hay acceso a HomePos/BedPos se permite
+                // que HealthRetreat, Flee o Combat tomen el turno como último recurso.
                 case AutonomyIntent.StormSafety: return 18;
                 case AutonomyIntent.MedicalCare: return 25;
                 case AutonomyIntent.Rescue: return 26;

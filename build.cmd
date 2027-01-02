@@ -25,7 +25,7 @@ if not exist "%VS_DIR%\VintagestoryAPI.dll" (
 if not exist "%VS_DIR%\Lib\0Harmony.dll" (
     echo ERROR: No se encontro 0Harmony.dll en:
     echo   "%VS_DIR%\Lib"
-    echo Esta versión utiliza Harmony para compatibilidad de asientos de pasajero, interacción segura con NPC y recuperación de KO.
+    echo Esta versión utiliza Harmony para compatibilidad genérica de asientos de pasajero y animaciones de montura.
     pause
     exit /b 1
 )
@@ -54,7 +54,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo ==== CompanionsMod 0.13.0-Dev1 / Unified Land-Water A* Experimental ====
+echo ==== CompanionsMod 0.13.2-Dev5 / Recovery Safety + Performance Fix1 CompileFix1 / Boat Passenger + Navigation Fix1 / Original Phrase Behavior + Boat Dialogue / Boat Dismount Fix1 / Gear Condition Notices1 ====
 echo VintageStory: "%VS_DIR%"
 dotnet build "CompanionsMod.csproj" -c Release -p:VSPath="%VS_DIR%"
 if errorlevel 1 (
@@ -64,7 +64,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-set "PACKAGE=companionsmod_0.13.0-Dev1_UnifiedLandWaterAStar_Experimental.zip"
+set "PACKAGE=companionsmod_0.13.2-Dev5_RecoverySafetyPerformanceFix1_CompileFix1_BoatPassengerNavigationFix1_BoatPassengerDismountFix1_PhraseRestore_BoatDialogue1_GearConditionNotice1.zip"
 set "MODS_CLIENT=%APPDATA%\Vintagestory\Mods"
 set "MODS_DATA=%APPDATA%\VintagestoryData\Mods"
 set "BACKUP=%APPDATA%\VintagestoryData\Mods_Backup\CompanionsMod"

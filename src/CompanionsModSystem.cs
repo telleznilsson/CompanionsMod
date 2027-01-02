@@ -110,15 +110,33 @@ namespace CompanionsMod
             {
                 harmony = new Harmony("companionsmod.hostile-targeting");
                 harmony.PatchAll(typeof(CompanionHostileTargetPatches).Assembly);
+                api.Logger.Notification(
+                    "[Companions] compatibilidad de pasajeros: interceptores CanMount detectados en "
+                    + CompanionRideablePassengerSeatPatch.TargetMethodCount
+                    + " implementación(es) IMountableSeat; registro dinámico de SuggestedAnimation en EntityAgent.doMount="
+                    + (CompanionPassengerAnimationMountPatch.TargetAvailable ? "disponible" : "NO DISPONIBLE"));
+                if (CompanionRideablePassengerSeatPatch.TargetMethodCount == 0)
+                    api.Logger.Warning("[Companions] no se encontró ninguna implementación IMountableSeat.CanMount; los pasajeros pueden seguir rechazados por monturas de terceros.");
+                if (!CompanionPassengerAnimationMountPatch.TargetAvailable)
+                    api.Logger.Warning("[Companions] no se encontró EntityAgent.doMount(IMountableSeat); no se puede registrar previamente SuggestedAnimation en el helper.");
                 api.Logger.Notification("[Companions] compatibilidad RipHarvestable instalada: los golpes de compañeros contratados omiten solo el callback de cosecha vanilla");
                 api.Logger.Notification("[Companions] suprimido el aviso vanilla 'npc selected' solo para acompañantes; clic derecho de gestión preservado");
                 api.Logger.Notification("[Companions] luz dinámica de mano secundaria y principal habilitada para companions contratados");
-                if (CompanionFleeCandidateFilterPatch.MethodCount > 0)
-                    api.Logger.Notification("[Companions] filtro individual de huida de animales hacia acompañantes instalado en "
-                        + CompanionFleeCandidateFilterPatch.MethodCount + " método(s) de validación de objetivos");
+                if (CompanionTargetCandidateValidationPatch.MethodCount > 0)
+                    api.Logger.Notification("[Companions] filtro individual de candidatos instalado en "
+                        + CompanionTargetCandidateValidationPatch.MethodCount
+                        + " método(s): huida de animales y exclusión del estado KO (MortallyWounded) durante la validación de objetivos hostiles");
                 else
-                    api.Logger.Warning("[Companions] no se encontró un método de validación individual para FleeEntity; "
-                        + "no se ampliarán los filtros de huida para evitar falsos positivos");
+                    api.Logger.Warning("[Companions] no se encontró ningún método común de validación individual de objetivos; "
+                        + "no se puede confirmar la protección KO durante la adquisición de objetivos ni ampliar FleeEntity");
+
+                if (CompanionKnockoutActiveTargetGetterPatch.MethodCount > 0)
+                    api.Logger.Notification("[Companions] filtro de objetivos hostiles ya adquiridos instalado en "
+                        + CompanionKnockoutActiveTargetGetterPatch.MethodCount
+                        + " getter(s) TargetEntity: un companion en KO (MortallyWounded) deja de exponerse como objetivo actual");
+                else
+                    api.Logger.Warning("[Companions] no se encontró ningún getter TargetEntity en las tareas targetable; "
+                        + "la protección de objetivos ya adquiridos dependerá de la validación individual");
             }
 
             // Capa de mapa privada: representa únicamente al compañero contratado por el

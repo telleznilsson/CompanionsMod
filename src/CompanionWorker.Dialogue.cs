@@ -194,8 +194,8 @@ namespace CompanionsMod
                     personalMemoryDialogueTimer = 21600f + (float)rand.NextDouble() * 14400f;
                     return;
                 }
-                // No consultar recuerdos ni ejecutar inferencias en cada tick cuando
-                // todavía no existe uno elegible o falta una traducción.
+                // Si todavía no existe un recuerdo elegible, volver a consultar con
+                // baja frecuencia sin ejecutar inferencias en cada tick.
                 personalMemoryDialogueTimer = 90f + (float)rand.NextDouble() * 90f;
             }
 

@@ -1564,6 +1564,22 @@ namespace CompanionsMod
                 OnNavFail(why);
                 return;
             }
+
+            // El watchdog puede dispararse justo después de que el movimiento físico
+            // ya haya entrado en el margen de llegada del waypoint. Recalcular desde
+            // el mismo bloque fuerza a FindPath() a rechazar el nodo inicial y explorar
+            // miles de nodos buscando otra celda dentro de una tolerancia que ya se
+            // cumplió. Finalizar aquí usa exactamente el mismo margen que el seguidor
+            // y evita contabilizar como fallo un paso que sí llegó.
+            if (IsGuardExplorationNavigation() && navTarget != null
+                && Reached(navTarget, 0.65d, 0.85d))
+            {
+                LogCd("guard-nav-replan-already-arrived", 3f,
+                    "el watchdog pidió recalcular, pero ya estoy dentro del margen físico del waypoint; finalizo el tramo sin repetir A*");
+                FinishNav();
+                return;
+            }
+
             replans++;
             // Para pasos normales se descarta la celda que no pudo alcanzarse. Un salto
             // fallido descarta su transición dirigida concreta, no el suelo de aterrizaje:

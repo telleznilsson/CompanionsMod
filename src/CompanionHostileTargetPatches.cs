@@ -5,6 +5,7 @@ using System.Reflection;
 using HarmonyLib;
 using Vintagestory.API.Common;
 using Vintagestory.API.Common.Entities;
+using Vintagestory.API.MathTools;
 using Vintagestory.API.Datastructures;
 using Vintagestory.GameContent;
 
@@ -17,6 +18,73 @@ namespace CompanionsMod
     /// </summary>
     internal static class CompanionHostileTargetPatches
     {
+        sealed class NearbyCompanionCacheEntry
+        {
+            public IWorldAccessor World;
+            public Vec3d Origin;
+            public int Dimension;
+            public long ExpiresAtMs;
+            public Entity[] Candidates;
+        }
+
+        // Harmony can ask the same creature task to validate helper codes several
+        // times in one server tick. Reuse only the spatial candidate list briefly;
+        // each companion's current hired/retaliatory state is still checked per call.
+        static readonly Dictionary<(long entityId, int horizontal, int vertical, bool aliveOnly), NearbyCompanionCacheEntry>
+            nearbyCompanionCache = new Dictionary<(long entityId, int horizontal, int vertical, bool aliveOnly), NearbyCompanionCacheEntry>();
+        const long NearbyCompanionCacheLifetimeMs = 50L;
+        static long nextNearbyCompanionCacheSweepAtMs;
+
+        static Entity[] GetNearbyCompanionCandidates(EntityAgent owner, int horizontalRadius,
+            int verticalRadius, bool helpersOnly)
+        {
+            if (owner?.World == null || owner.Pos == null) return Array.Empty<Entity>();
+
+            long nowMs = owner.World.ElapsedMilliseconds;
+            var key = (owner.EntityId, horizontalRadius, verticalRadius, helpersOnly);
+            if (nearbyCompanionCache.TryGetValue(key, out NearbyCompanionCacheEntry cached)
+                && ReferenceEquals(cached.World, owner.World)
+                && cached.Dimension == owner.Pos.Dimension
+                && cached.ExpiresAtMs >= nowMs
+                && cached.Origin != null
+                && cached.Origin.DistanceTo(owner.Pos.XYZ) <= 0.5d)
+            {
+                return cached.Candidates ?? Array.Empty<Entity>();
+            }
+
+            Entity[] candidates = owner.World.GetEntitiesAround(owner.Pos.XYZ,
+                horizontalRadius, verticalRadius, candidate => helpersOnly
+                    ? candidate != null && candidate.Alive && IsCompanionCode(candidate.Code?.Path)
+                    : candidate is EntityPlayerBot) ?? Array.Empty<Entity>();
+
+            nearbyCompanionCache[key] = new NearbyCompanionCacheEntry
+            {
+                World = owner.World,
+                Origin = owner.Pos.XYZ.Clone(),
+                Dimension = owner.Pos.Dimension,
+                ExpiresAtMs = nowMs + NearbyCompanionCacheLifetimeMs,
+                Candidates = candidates
+            };
+
+            if (nowMs >= nextNearbyCompanionCacheSweepAtMs)
+            {
+                nextNearbyCompanionCacheSweepAtMs = nowMs + 3000L;
+                List<(long entityId, int horizontal, int vertical, bool aliveOnly)> expired = null;
+                foreach (KeyValuePair<(long entityId, int horizontal, int vertical, bool aliveOnly), NearbyCompanionCacheEntry> entry
+                    in nearbyCompanionCache)
+                {
+                    if (entry.Value != null && entry.Value.ExpiresAtMs >= nowMs
+                        && ReferenceEquals(entry.Value.World, owner.World)) continue;
+                    expired ??= new List<(long entityId, int horizontal, int vertical, bool aliveOnly)>();
+                    expired.Add(entry.Key);
+                }
+                if (expired != null)
+                    foreach (var expiredKey in expired) nearbyCompanionCache.Remove(expiredKey);
+            }
+
+            return candidates;
+        }
+
         internal static EntityAgent GetTargetableTaskOwner(object task)
         {
             if (task == null) return null;
@@ -37,8 +105,7 @@ namespace CompanionsMod
             if (owner?.World == null) return false;
             if (!CompanionHostiles.IsRetaliatoryCode(owner.Code)
                 && !CompanionHostiles.IsFlaggedRetaliator(owner.EntityId, owner.World.ElapsedMilliseconds)) return false;
-            Entity[] nearby = owner.World.GetEntitiesAround(owner.Pos.XYZ, 18f, 12f,
-                candidate => candidate is EntityPlayerBot);
+            Entity[] nearby = GetNearbyCompanionCandidates(owner, 18, 12, false);
             if (nearby == null) return false;
             foreach (Entity candidate in nearby)
             {
@@ -51,6 +118,7 @@ namespace CompanionsMod
         internal static bool IsAllowedRetaliatoryCandidate(object task, Entity candidate)
         {
             if (!IsCompanionCode(candidate?.Code?.Path)) return true;
+            if (IsProtectedKnockoutCompanion(candidate)) return false;
             EntityAgent owner = GetTargetableTaskOwner(task);
             if (owner == null) return false;
             if (CompanionHostiles.IsHostileCode(owner.Code)) return true;
@@ -63,9 +131,29 @@ namespace CompanionsMod
         internal static bool IsHostileTaskOwner(object task)
         {
             EntityAgent owner = GetTargetableTaskOwner(task);
-            // Lista permanente: reglas JSON + respaldo vanilla. Los poachers quedan
-            // habilitados solo cuando el NPC candidato ya recibio dano de ese mismo mob.
+            // Lista permanente: reglas JSON + respaldo vanilla. Los neutrales
+            // retaliatorios solo quedan habilitados cuando el companion candidato
+            // registró al mismo atacante.
             return CompanionHostiles.IsHostileCode(owner?.Code) || IsRetaliatoryTaskOwner(task);
+        }
+
+        /// <summary>
+        /// Un companion contratado deja de ser un objetivo válido para las tareas
+        /// hostiles exclusivamente mientras está en KO (MortallyWounded). En cuanto
+        /// el juego lo pasa a Recovering tras recibir curación, vuelve a ser seleccionable.
+        /// Se consulta el estado vanilla actual para cubrir también objetivos retenidos.
+        /// Los helpers no contratados conservan el comportamiento normal.
+        /// </summary>
+        internal static bool IsProtectedKnockoutCompanion(Entity candidate)
+        {
+            if (!IsCompanionCode(candidate?.Code?.Path)) return false;
+
+            EntityBehaviorCompanion companion = candidate.GetBehavior<EntityBehaviorCompanion>();
+            if (companion?.IsHired != true) return false;
+
+            EntityBehaviorMortallyWoundable woundable =
+                candidate.GetBehavior<EntityBehaviorMortallyWoundable>();
+            return woundable?.HealthState == EnumEntityHealthState.MortallyWounded;
         }
 
         internal static bool IsPlayerFleeTaskOwner(object task)
@@ -111,16 +199,18 @@ namespace CompanionsMod
             // Si no pudimos encontrar un hook que filtre el Entity candidato individual,
             // no añadimos helper al filtro por código: hacerlo volvería a afectar a todos
             // los compañeros por compartir el mismo Code.Path.
-            if (CompanionFleeCandidateFilterPatch.MethodCount <= 0) return false;
+            if (CompanionTargetCandidateValidationPatch.MethodCount <= 0) return false;
             EntityAgent animal = GetPlayerFleeTaskAnimal(task);
             if (animal?.World == null) return false;
 
-            Entity[] nearby = animal.World.GetEntitiesAround(animal.Pos.XYZ, 50f, 50f,
-                candidate => candidate != null && candidate.Alive && IsCompanionCode(candidate.Code?.Path));
+            Entity[] nearby = GetNearbyCompanionCandidates(animal, 50, 50, true);
             if (nearby == null) return false;
             foreach (Entity candidate in nearby)
             {
-                EntityBehaviorCompanion behavior = candidate?.GetBehavior<EntityBehaviorCompanion>();
+                // A cached spatial snapshot may outlive a despawn/death by one server
+                // tick; preserve the original alive-only condition at evaluation time.
+                if (candidate?.Alive != true) continue;
+                EntityBehaviorCompanion behavior = candidate.GetBehavior<EntityBehaviorCompanion>();
                 if (behavior != null && behavior.ShouldAnimalFleeFromCompanion()) return true;
             }
             return false;
@@ -238,11 +328,11 @@ namespace CompanionsMod
         }
     }
 
-    // Filtra el Entity candidato real de FleeEntity. El filtro adicional garantiza
-    // que solo se incluya al helper que realmente está contratado, sin cambiar el
-    // comportamiento de NPCs libres que comparten el mismo código de entidad.
+    // Filtra el Entity candidato real después de que el filtro por código haya
+    // incluido helper. Además de la validación individual de huida, descarta el
+    // estado MortallyWounded (KO) de objetivos hostiles para soltar ataques retenidos.
     [HarmonyPatch]
-    internal static class CompanionFleeCandidateFilterPatch
+    internal static class CompanionTargetCandidateValidationPatch
     {
         internal static int MethodCount { get; private set; }
 
@@ -290,31 +380,133 @@ namespace CompanionsMod
         static bool Prefix(object __instance, object[] __args, ref bool __result)
         {
             bool fleeTask = CompanionHostileTargetPatches.IsPlayerFleeTaskOwner(__instance);
-            bool retaliatoryTask = !fleeTask
+            EntityAgent taskOwner = CompanionHostileTargetPatches.GetTargetableTaskOwner(__instance);
+            bool permanentlyHostileTask = !fleeTask
+                && CompanionHostiles.IsHostileCode(taskOwner?.Code);
+            bool retaliatoryTask = !fleeTask && !permanentlyHostileTask
                 && CompanionHostileTargetPatches.IsRetaliatoryTaskOwner(__instance);
-            if (!fleeTask && !retaliatoryTask) return true;
+            bool hostileTask = permanentlyHostileTask || retaliatoryTask;
+            if (!fleeTask && !hostileTask) return true;
             if (__args == null) return true;
 
             Entity candidate = null;
             foreach (object argument in __args)
             {
-                if (argument is Entity entityArgument)
+                // Algunos validadores reciben primero la entidad dueña de la tarea y
+                // después el candidato. Elegir el primer Entity podía dejar pasar el
+                // helper KO al inspeccionar el argumento equivocado.
+                if (argument is Entity entityArgument
+                    && CompanionHostileTargetPatches.IsCompanionCode(entityArgument.Code?.Path))
                 {
                     candidate = entityArgument;
                     break;
                 }
             }
-            if (!CompanionHostileTargetPatches.IsCompanionCode(candidate?.Code?.Path)) return true;
+            if (candidate == null) return true;
 
-            bool allowed = fleeTask
-                ? CompanionHostileTargetPatches.IsAllowedFleeCandidate(__instance, candidate)
-                : CompanionHostileTargetPatches.IsAllowedRetaliatoryCandidate(__instance, candidate);
-            if (!allowed)
+            // Este filtro se ejecuta sobre el candidato real, no sobre el code path
+            // compartido por todos los helpers. También se llama al validar objetivos
+            // ya adquiridos, por lo que un hostil debe soltar al compañero al entrar KO.
+            if (hostileTask
+                && CompanionHostileTargetPatches.IsProtectedKnockoutCompanion(candidate))
             {
                 __result = false;
                 return false;
             }
+
+            if (fleeTask
+                && !CompanionHostileTargetPatches.IsAllowedFleeCandidate(__instance, candidate))
+            {
+                __result = false;
+                return false;
+            }
+
+            if (retaliatoryTask
+                && !CompanionHostileTargetPatches.IsAllowedRetaliatoryCandidate(__instance, candidate))
+            {
+                __result = false;
+                return false;
+            }
+
+            // Para hostiles permanentes se conserva toda la validación vanilla (rango,
+            // visibilidad y condiciones adicionales); solo se rechaza el estado KO.
             return true;
+        }
+    }
+
+
+    // Algunos AI tasks conservan un objetivo después de adquirirlo. Filtrar solo la
+    // búsqueda inicial no es suficiente: al leer TargetEntity, los tasks hostiles deben
+    // dejar de exponer al companion mientras permanece en KO (MortallyWounded).
+    [HarmonyPatch]
+    internal static class CompanionKnockoutActiveTargetGetterPatch
+    {
+        internal static int MethodCount { get; private set; }
+
+        static IEnumerable<MethodBase> TargetMethods()
+        {
+            MethodCount = 0;
+            var seen = new HashSet<MethodBase>();
+            Type[] roots = { typeof(AiTaskBaseTargetable), typeof(AiTaskBaseTargetableR) };
+            // Incluye tareas vanilla y tareas de terceros que hereden de cualquiera
+            // de las dos bases compartidas; no depende de que residan en el mismo DLL.
+            System.Reflection.Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
+
+            BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            foreach (System.Reflection.Assembly assembly in assemblies)
+            {
+                Type[] types;
+                try { types = assembly.GetTypes(); }
+                catch (ReflectionTypeLoadException ex) { types = ex.Types; }
+                catch { continue; }
+                if (types == null) continue;
+
+                foreach (Type type in types)
+                {
+                    if (type == null) continue;
+                    bool targetable = false;
+                    foreach (Type root in roots)
+                    {
+                        if (root.IsAssignableFrom(type)) { targetable = true; break; }
+                    }
+                    if (!targetable) continue;
+
+                    PropertyInfo[] properties;
+                    try { properties = type.GetProperties(flags); }
+                    catch { continue; }
+                    foreach (PropertyInfo property in properties)
+                    {
+                        if (!string.Equals(property.Name, "TargetEntity", StringComparison.Ordinal)
+                            || property.PropertyType != typeof(Entity)) continue;
+                        MethodInfo getter = property.GetGetMethod(true);
+                        if (getter == null || getter.IsStatic || !seen.Add(getter)) continue;
+                        MethodCount++;
+                        yield return getter;
+                    }
+                }
+            }
+        }
+
+        static void Postfix(object __instance, ref Entity __result)
+        {
+            if (!CompanionHostileTargetPatches.IsProtectedKnockoutCompanion(__result)) return;
+
+            EntityAgent taskOwner = CompanionHostileTargetPatches.GetTargetableTaskOwner(__instance);
+            if (taskOwner?.World == null) return;
+            if (CompanionHostiles.IsHostileCode(taskOwner.Code))
+            {
+                __result = null;
+                return;
+            }
+
+            long nowMs = taskOwner.World.ElapsedMilliseconds;
+            bool configuredRetaliator = CompanionHostiles.IsRetaliatoryCode(taskOwner.Code);
+            bool sharedRetaliator = CompanionHostiles.IsFlaggedRetaliator(taskOwner.EntityId, nowMs);
+            if ((configuredRetaliator || sharedRetaliator)
+                && CompanionHostileTargetPatches.IsRetaliatoryTaskOwner(__instance))
+            {
+                __result = null;
+            }
         }
     }
 }

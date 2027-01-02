@@ -32,6 +32,16 @@ namespace CompanionsMod
         string coordinatedTaskLastReason = "inicio";
         string coordinatedTaskLastBlockReason = "-";
         int coordinatedTaskDecisionSequence;
+        // A task that throws is suspended without deleting its valid target/progress.
+        // The retry window grows only for that intent; emergencies are never quarantined.
+        readonly Dictionary<AutonomyIntent, long> coordinatedTaskRetryAfterMs =
+            new Dictionary<AutonomyIntent, long>();
+        readonly Dictionary<AutonomyIntent, int> coordinatedTaskFailureCounts =
+            new Dictionary<AutonomyIntent, int>();
+        readonly Dictionary<AutonomyIntent, long> coordinatedTaskLastFailureAtMs =
+            new Dictionary<AutonomyIntent, long>();
+        const long TaskExceptionEscalationWindowMs = 60000L;
+        float taskErrorNoticeCooldown;
         bool skinSuspendedForStorage;
         bool deliveringToOwner;
         // Permanencia de la respuesta a daño mientras queden hostiles en la zona local.
@@ -56,11 +66,10 @@ namespace CompanionsMod
             if (comp == null || !comp.IsHired) return "sin-tareas-profesionales";
             string shared = "seguridad/supervivencia coordinada; curación puntual; mantenimiento fisiológico continuo; descanso nocturno si la armadura es insuficiente o la salud baja (hasta amanecer);";
             if (comp.Order == CompanionOrder.Pause) return shared + " pausa";
-            if (comp.Order == CompanionOrder.Follow) return shared + " seguir, desollado cercano";
+            if (IsEscortCombatProfile()) return shared + " escolta, defensa, desollado cercano";
+            if (IsFollowOwnerProfile()) return "seguimiento cercano (separación mínima 2 bloques); defensa reactiva del dueño y propia; curación; sin trabajos, desollado, rescate, huida general ni patrulla";
             if (comp.Role == CompanionRole.Guardian)
             {
-                if (comp.GuardianMode == CompanionGuardianMode.Escort)
-                    return shared + " escolta, defensa, desollado cercano";
                 if (comp.Order == CompanionOrder.Work)
                     return shared + " combate, desollado, depósito, retorno, patrulla, visita, exploración";
             }
@@ -78,6 +87,12 @@ namespace CompanionsMod
 
         void TaskCoordinatorResetForSession(string reason)
         {
+            // Todo reinicio de sesión (orden/rol, KO, montura o ciclo de vida) debe
+            // cerrar primero la interacción física del cofre. Centralizarlo aquí evita
+            // que un llamador limpie depPhase antes de que CloseLid pueda observarla;
+            // el botín y la marca persistente de overflow nunca se eliminan.
+            TaskCoordinatorCancelDepositTransientState(
+                "reinicio del coordinador: " + (reason ?? "nueva sesión"));
             if (coordinatedTaskOwner != AutonomyIntent.None || coordinatedSuspendedTasks.Count > 0)
                 TaskCoordinatorTrace("RESET-SESSION; motivo=" + (reason ?? "nueva sesión")
                     + "; propietario=" + AutonomyIntentName(coordinatedTaskOwner)
@@ -86,6 +101,9 @@ namespace CompanionsMod
             coordinatedTaskState = CoordinatedTaskState.None;
             coordinatedSuspendedTasks.Clear();
             coordinatedTaskOwnerSinceMs = 0L;
+            coordinatedTaskRetryAfterMs.Clear();
+            coordinatedTaskFailureCounts.Clear();
+            coordinatedTaskLastFailureAtMs.Clear();
             coordinatedTaskLastReason = reason ?? "nueva sesión";
             coordinatedTaskLastBlockReason = "-";
             // Un cambio de orden/rol, KO o reinicio completo no puede heredar un
@@ -120,9 +138,124 @@ namespace CompanionsMod
             cachedEscortHasSuperiorThreat = false;
             cachedEscortHostilePresence = false;
             escortThreatCountCooldown = 0f;
+            depositing = false;
             deliveringToOwner = false;
             ownerDeliveryRetryTimer = 0f;
             ownerDeliveryRouteWait = 0f;
+        }
+
+        void TaskCoordinatorCancelDepositTransientState(string reason)
+        {
+            if (depPhase != DepPhase.Approach || lidPos != null || lidInv != null)
+                AbortDeposit();
+            depositing = false;
+            deliveringToOwner = false;
+            deliverTimer = 0f;
+            ownerDeliveryRetryTimer = 0f;
+            ownerDeliveryRouteWait = 0f;
+            depPhase = DepPhase.Approach;
+            depTimer = 0f;
+            depositFor = null;
+            depositStand = null;
+            depositApproachPath = null;
+            depositApproachOrigin = null;
+            depSkipped.Clear();
+            TaskCoordinatorTrace("CANCEL sesión transitoria Deposit; motivo="
+                + (reason ?? "perfil no habilitado") + "; se conserva la carga/overflow pendiente");
+        }
+
+        /// <summary>
+        /// Autoriza el autoembarque del propietario solo cuando no hay una emergencia
+        /// que deba conservar el control del trabajador. EntityBehaviorCompanion llama
+        /// esto antes de TryMount, ya que el modo pasajero reinicia la sesión del
+        /// coordinador y suspende por completo Tick().
+        ///
+        /// Política: WaterEscape, HealthRetreat, StormSafety, navegación de rescate,
+        /// combate/huida, rescate y recuperación crítica de hambre tienen prioridad.
+        /// El autoembarque se reintenta después de que la emergencia finalice; nunca
+        /// se borra una tarea prioritaria como efecto colateral de subir a una montura.
+        /// FollowOwner y EscortOwner sí pueden ceder voluntariamente al pasajero.
+        /// </summary>
+        public bool CanAutoBoardOwnerMount(out string blockReason)
+        {
+            blockReason = null;
+
+            if (comp?.IsHired != true)
+            {
+                blockReason = "sin contrato activo";
+                return false;
+            }
+            if (entity == null || !entity.Alive || knockoutPaused)
+            {
+                blockReason = "entidad inactiva o en recuperación KO";
+                return false;
+            }
+
+            // StormSafety mantiene el protocolo completo, incluidos fallback y defensa.
+            // No se convierte una orden de montura en un bypass externo del coordinador.
+            if (temporalStormSafetyActive || coordinatedTaskOwner == AutonomyIntent.StormSafety)
+            {
+                blockReason = "StormSafety conserva el control hasta que finalice la tormenta";
+                return false;
+            }
+
+            // Si ya está nadando, no abandonar el A* de salida para intentar subir a un
+            // vehículo que puede alejarse. Cuando llegue a una superficie segura, el
+            // reintento automático volverá a buscar asiento en la montura del propietario.
+            if (entity.Swimming || waterEscapeActive
+                || coordinatedTaskOwner == AutonomyIntent.WaterEscape)
+            {
+                blockReason = "WaterEscape debe alcanzar primero una superficie segura";
+                return false;
+            }
+
+            // Comprobar tanto el propietario registrado como los estados vivos evita
+            // que un Tick de autoembarque, ejecutado antes de worker.Tick(), pase por
+            // delante de una emergencia que aún no ha sido liberada por BeginTick.
+            if (coordinatedTaskOwner != AutonomyIntent.None
+                && IsTaskEmergency(coordinatedTaskOwner))
+            {
+                blockReason = AutonomyIntentName(coordinatedTaskOwner) + " conserva la prioridad";
+                return false;
+            }
+
+            EntityBehaviorHealth ownHealth = entity.GetBehavior<EntityBehaviorHealth>();
+            if (ownHealth != null && ownHealth.MaxHealth > 0f
+                && ownHealth.Health / ownHealth.MaxHealth <= HealthRetreatStart)
+            {
+                blockReason = "salud por debajo del umbral de retirada médica";
+                return false;
+            }
+
+            if (retreating || healthAwaitingMedicine
+                || coordinatedTaskOwner == AutonomyIntent.HealthRetreat)
+            {
+                blockReason = "retirada médica o aplicación de medicina en curso";
+                return false;
+            }
+            if (preservationTrapped || coordinatedTaskOwner == AutonomyIntent.NavigationRecovery)
+            {
+                blockReason = "recuperación ambiental/navegación en curso";
+                return false;
+            }
+            if (fighting || bowDrawing || stoneCharging || damageResponseCombatActive
+                || fleeing || damageResponseFleeActive || guardThreatRetreating)
+            {
+                blockReason = "respuesta defensiva o evasiva en curso";
+                return false;
+            }
+            if (rescueTargetEntityId != 0L || coordinatedTaskOwner == AutonomyIntent.Rescue)
+            {
+                blockReason = "reserva de rescate activa";
+                return false;
+            }
+            if (hungerBlocked || coordinatedTaskOwner == AutonomyIntent.HungerRecovery)
+            {
+                blockReason = "recuperación crítica de hambre en curso";
+                return false;
+            }
+
+            return true;
         }
 
         bool TaskCoordinatorRequireOwner(AutonomyIntent task, string source)
@@ -170,6 +303,7 @@ namespace CompanionsMod
                 case AutonomyIntent.NavigationRecovery:
                 case AutonomyIntent.StormSafety:
                 case AutonomyIntent.HungerRecovery:
+                case AutonomyIntent.FollowOwner:
                 case AutonomyIntent.GuardReturn:
                 case AutonomyIntent.GuardVisit:
                 case AutonomyIntent.GuardPatrol:
@@ -179,6 +313,85 @@ namespace CompanionsMod
                 default:
                     return false;
             }
+        }
+
+        bool TaskCoordinatorIsExceptionQuarantined(AutonomyIntent task, long nowMs)
+        {
+            if (!coordinatedTaskRetryAfterMs.TryGetValue(task, out long retryAtMs)) return false;
+            if (retryAtMs > nowMs) return true;
+
+            coordinatedTaskRetryAfterMs.Remove(task);
+            return false;
+        }
+
+        bool TaskCoordinatorCanQuarantineException(AutonomyIntent task)
+        {
+            // These are ordinary/resumable work intents. Never quarantine survival,
+            // combat, navigation recovery, explicit owner orders, or rescue ownership.
+            return task == AutonomyIntent.CorpseSalvage
+                || task == AutonomyIntent.Deposit
+                || task == AutonomyIntent.GuardReturn
+                || task == AutonomyIntent.GuardVisit
+                || task == AutonomyIntent.GuardPatrol
+                || task == AutonomyIntent.LumberjackWork
+                || task == AutonomyIntent.HarvesterWork;
+        }
+
+        void TaskCoordinatorQuarantineFailedTask(AutonomyIntent task, string source)
+        {
+            if (!TaskCoordinatorCanQuarantineException(task)) return;
+
+            long nowMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
+            if (coordinatedTaskLastFailureAtMs.TryGetValue(task, out long lastFailureAtMs)
+                && (nowMs < lastFailureAtMs || nowMs - lastFailureAtMs > TaskExceptionEscalationWindowMs))
+            {
+                coordinatedTaskFailureCounts.Remove(task);
+            }
+            coordinatedTaskFailureCounts.TryGetValue(task, out int previousFailures);
+            int failures = Math.Min(8, previousFailures + 1);
+            coordinatedTaskLastFailureAtMs[task] = nowMs;
+            coordinatedTaskFailureCounts[task] = failures;
+            int exponent = Math.Min(4, failures - 1);
+            long retryDelayMs = Math.Min(30000L, 2000L << exponent);
+            coordinatedTaskRetryAfterMs[task] = nowMs + retryDelayMs;
+
+            if (IsTaskResumable(task)) TaskCoordinatorPushSuspended(task);
+
+            // Deposit may have opened a lid or started a transfer before the exception.
+            // Close/abort only its physical transaction; retain loot and overflow markers.
+            if (task == AutonomyIntent.Deposit)
+            {
+                try
+                {
+                    TaskCoordinatorCancelDepositTransientState(
+                        "excepción en " + (source ?? "tarea") + "; reintento aplazado");
+                }
+                catch (Exception cleanupException)
+                {
+                    Log("TASK-DIAG DEPOSIT-CLEANUP-FAIL: " + cleanupException);
+                }
+            }
+            else if (task == AutonomyIntent.CorpseSalvage && job == Job.Skin)
+            {
+                // Do not discard the corpse or skin progress. On resume, revalidate access.
+                skinPriorityTaskResumed = false;
+                skinAccessNeedsRevalidation = IsGuardWorkProfile();
+            }
+
+            if (coordinatedTaskOwner == task)
+            {
+                coordinatedTaskOwner = AutonomyIntent.None;
+                coordinatedTaskState = CoordinatedTaskState.None;
+                coordinatedTaskOwnerSinceMs = 0L;
+            }
+
+            coordinatedTaskLastBlockReason = "excepción en " + AutonomyIntentName(task)
+                + "; reintento en " + (retryDelayMs / 1000L) + " s";
+            TaskCoordinatorTrace("FAULT-SKIP " + AutonomyIntentName(task)
+                + "; origen=" + (source ?? "desconocido")
+                + "; fallosConsecutivos=" + failures
+                + "; reintentoMs=" + retryDelayMs
+                + "; objetivo/progreso conservados; se evaluarán otras tareas");
         }
 
         bool IsTaskEnabledForProfile(AutonomyIntent task)
@@ -194,7 +407,11 @@ namespace CompanionsMod
             switch (task)
             {
                 case AutonomyIntent.CorpseSalvage:
-                    return comp.IsHired && order != CompanionOrder.Pause;
+                    // Follow normal no ejecuta tareas de recolección: solo seguimiento,
+                    // defensa reactiva y supervivencia. Guardian/Escort conserva su
+                    // excepción previa de desollado cercano.
+                    return comp.IsHired && order != CompanionOrder.Pause
+                        && !IsFollowOwnerProfile();
                 case AutonomyIntent.Deposit:
                     return comp.IsHired && order == CompanionOrder.Work && !escortMode;
                 case AutonomyIntent.LumberjackWork:
@@ -208,15 +425,20 @@ namespace CompanionsMod
                 case AutonomyIntent.EscortOwner:
                     return escortMode && order != CompanionOrder.Pause;
                 case AutonomyIntent.Combat:
-                    return (role == CompanionRole.Guardian && (escortMode || order != CompanionOrder.Follow))
+                    // Follow puede reclamar Combat exclusivamente como respuesta reactiva
+                    // a daño real propio o del dueño. El escaneo proactivo sigue desactivado.
+                    return IsFollowOwnerProfile()
+                        || (role == CompanionRole.Guardian && (escortMode || order != CompanionOrder.Follow))
                         || (CompanionRoleRules.SupportsCloseWorkDefense(role)
                             && order == CompanionOrder.Work && comp.RecollectionCloseDefense);
                 case AutonomyIntent.Flee:
                     return role != CompanionRole.Guardian && order != CompanionOrder.Follow;
+                case AutonomyIntent.Rescue:
+                    return comp.IsHired && !IsFollowOwnerProfile();
                 case AutonomyIntent.Sleep:
                     return sleeping || ShouldPrioritizeNightSleep(order, escortMode);
                 case AutonomyIntent.FollowOwner:
-                    return order == CompanionOrder.Follow;
+                    return IsFollowOwnerProfile();
                 case AutonomyIntent.ManualPause:
                     return order == CompanionOrder.Pause;
                 case AutonomyIntent.HungerRecovery:
@@ -246,10 +468,24 @@ namespace CompanionsMod
                         && IsLootableCorpse(skinTarget)
                         && CanSkinInCurrentMode(skinTarget);
                 case AutonomyIntent.Deposit:
-                    // La descarga obligatoria sigue siendo una tarea viva mientras se busca
-                    // una cara accesible. No liberar el depósito solo porque aún no se abrió el inventario.
-                    return depositing || deliveringToOwner
-                        || (plantWorkCompletionDepositPending && comp?.GearInventory != null && HasLoot());
+                {
+                    // Deposit solo puede conservar propiedad en los perfiles que la
+                    // habilitan. Si se cambia a Follow/Pause/Escort, cualquier bandera
+                    // logística antigua deja de mantener el turno aunque la marca de
+                    // overflow persista para reanudarla al volver a Work.
+                    bool depositProfileActive = comp?.IsHired == true
+                        && comp.Order == CompanionOrder.Work
+                        && !(comp.Role == CompanionRole.Guardian
+                            && comp.GuardianMode == CompanionGuardianMode.Escort);
+                    bool overflowStillHasLoot = HasStorageOverflowPending();
+                    // Una transferencia ya iniciada conserva su turno hasta que su
+                    // propia rutina cierre la tapa o termine la entrega, incluso si el
+                    // jugador vacía manualmente la mochila a mitad de la interacción.
+                    return depositProfileActive
+                        && (depositing || deliveringToOwner || overflowStillHasLoot
+                            || (plantWorkCompletionDepositPending
+                                && comp.GearInventory != null && HasLoot()));
+                }
                 case AutonomyIntent.Dead:
                     return entity != null && !entity.Alive;
                 case AutonomyIntent.Sleep:
@@ -291,7 +527,7 @@ namespace CompanionsMod
                     // aparte: no mantiene Combat ni sustituye las puertas locales de tareas.
                     // damageResponseFleeActive pertenece exclusivamente a Flee.
                     return fighting || bowDrawing || stoneCharging || damageResponseCombatActive
-                        || (comp?.Role == CompanionRole.Guardian && guardThreatRetreating);
+                        || (IsGuardWorkProfile() && guardThreatRetreating);
                 case AutonomyIntent.Flee:
                     return fleeing || damageResponseFleeActive;
                 case AutonomyIntent.Eating:
@@ -301,7 +537,7 @@ namespace CompanionsMod
                 case AutonomyIntent.ManualPause:
                     return comp != null && comp.Order == CompanionOrder.Pause;
                 case AutonomyIntent.FollowOwner:
-                    return comp != null && comp.Order == CompanionOrder.Follow;
+                    return IsFollowOwnerProfile();
                 case AutonomyIntent.EscortOwner:
                     return comp != null && comp.Role == CompanionRole.Guardian
                         && comp.GuardianMode == CompanionGuardianMode.Escort
@@ -314,6 +550,7 @@ namespace CompanionsMod
         void TaskCoordinatorBeginTick()
         {
             coordinatedTaskErrorCooldown = Math.Max(0f, coordinatedTaskErrorCooldown - dtNow);
+            taskErrorNoticeCooldown = Math.Max(0f, taskErrorNoticeCooldown - dtNow);
             if (skinResumeAccessRetryTimer > 0f)
                 skinResumeAccessRetryTimer = Math.Max(0f, skinResumeAccessRetryTimer - dtNow);
             // El cooldown de búsqueda se consume en el ciclo común, no dentro de
@@ -321,6 +558,17 @@ namespace CompanionsMod
             // positivo, y en ese caso un decremento interno nunca llegaría a ejecutarse.
             if (job != Job.Skin && skinScan > 0f)
                 skinScan = Math.Max(0f, skinScan - dtNow);
+
+            // Una orden/perfil puede cambiar mientras Deposit tiene una tapa abierta
+            // o espera un cofre. No mantener esa propiedad fuera de Work: cerrar la
+            // interacción, limpiar solo su estado transitorio y dejar intactos el botín
+            // y la marca persistente para que el perfil Work la retome más tarde.
+            if (coordinatedTaskOwner == AutonomyIntent.Deposit
+                && !IsTaskEnabledForProfile(AutonomyIntent.Deposit))
+            {
+                TaskCoordinatorCancelDepositTransientState("el perfil/orden ya no habilita descarga");
+            }
+
             if (comp == null || (!comp.IsHired && coordinatedTaskOwner == AutonomyIntent.None)) return;
             coordinatedTaskDiagnosticTimer -= dtNow;
 
@@ -333,6 +581,12 @@ namespace CompanionsMod
                 TaskCoordinatorTrace("RELEASE " + AutonomyIntentName(completed) + "; el estado de ejecución ya no está activo");
                 if (completed == AutonomyIntent.Combat || completed == AutonomyIntent.Flee)
                     CompleteDamageResponseLearningIfClear();
+                TaskCoordinatorResumeSuspended();
+            }
+            else if (coordinatedTaskOwner == AutonomyIntent.None && coordinatedSuspendedTasks.Count > 0)
+            {
+                // A faulted task may still be cooling down. Resume another valid task
+                // now; the failed one is reconsidered after its own retry deadline.
                 TaskCoordinatorResumeSuspended();
             }
 
@@ -374,8 +628,11 @@ namespace CompanionsMod
             // Combat usa el mismo motor de ataque como subacción y no puede preemptar
             // al padre; Flee/HealthRetreat tampoco pueden expulsar la protección.
             // Al entrar, StormSafety sí puede preemptar un Combat/Flee/retirada previos.
-            if (temporalStormSafetyActive)
+            if (temporalStormSafetyActive && !temporalStormFallbackDefenseActive)
             {
+                // Durante la reunión y la defensa junto al dueño/refugio, StormSafety
+                // conserva el turno: ningún mob puede desviar al compañero ni activar
+                // huida/retirada médica como tarea independiente.
                 if (requested == AutonomyIntent.Flee || requested == AutonomyIntent.HealthRetreat)
                     return false;
                 if (requested == AutonomyIntent.StormSafety
@@ -384,6 +641,15 @@ namespace CompanionsMod
                     return true;
                 if (requested == AutonomyIntent.Combat && current == AutonomyIntent.StormSafety)
                     return false;
+            }
+            if (temporalStormSafetyActive && temporalStormFallbackDefenseActive
+                && current == AutonomyIntent.StormSafety
+                && (requested == AutonomyIntent.Flee || requested == AutonomyIntent.Combat))
+            {
+                // Sin jugador/hogar/cama alcanzables, permitir defensa normal. La
+                // prioridad médica (10) ya puede preemptar StormSafety (18) por la
+                // jerarquía ordinaria, sin una excepción adicional.
+                return true;
             }
 
             // Un depósito abierto debe cerrar la tapa antes de ceder ante una emergencia.
@@ -399,14 +665,17 @@ namespace CompanionsMod
                 return GetAutonomyPriority(requested) < GetAutonomyPriority(current);
             if (IsTaskEmergency(current)) return false;
 
-            // Guardia puede convertir su tarea general de patrulla en una visita concreta
-            // cuando ya encontró un destino accesible. La transición es interna al perfil.
+            // FollowOwner solo cede ante emergencias reales y órdenes explícitas; nunca
+            // ante desollado, depósito, rescate o trabajos profesionales. Guardian/Escort
+            // mantiene su excepción independiente para desollado cercano.
+            // Guardia puede convertir patrulla en visita cuando encontró destino accesible.
             if (current == AutonomyIntent.GuardPatrol && requested == AutonomyIntent.GuardVisit)
                 return true;
 
-            // La orden Seguir/Escolta conserva la excepción histórica: puede atender
-            // un cadáver cercano antes de retomar el seguimiento del propietario.
-            if ((current == AutonomyIntent.FollowOwner || current == AutonomyIntent.EscortOwner)
+            // Solo Guardian/Escort conserva la excepción histórica de atender un cadáver
+            // cercano antes de retomar la protección del propietario. Follow normal no
+            // puede iniciar ni reanudar desollado.
+            if (current == AutonomyIntent.EscortOwner
                 && requested == AutonomyIntent.CorpseSalvage) return true;
 
             // Un depósito seleccionado conserva continuidad frente a tareas de
@@ -431,7 +700,7 @@ namespace CompanionsMod
             // solo puede suspenderlo cuando falta espacio para completar la cosecha.
             if (current == AutonomyIntent.CorpseSalvage
                 && requested == AutonomyIntent.Deposit)
-                return capacityRequired && skinSuspendedForStorage;
+                return capacityRequired && (skinSuspendedForStorage || HasStorageOverflowPending());
 
             int currentPriority = GetAutonomyPriority(current);
             int requestedPriority = GetAutonomyPriority(requested);
@@ -441,6 +710,35 @@ namespace CompanionsMod
         bool TaskCoordinatorTryClaim(AutonomyIntent requested, string reason, bool force = false, bool capacityRequired = false)
         {
             if (requested == AutonomyIntent.None) return false;
+
+            long requestNowMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
+            if (!IsTaskEmergency(requested)
+                && TaskCoordinatorIsExceptionQuarantined(requested, requestNowMs))
+            {
+                long retryAtMs = coordinatedTaskRetryAfterMs[requested];
+                coordinatedTaskLastBlockReason = "reintento en espera por excepción anterior";
+                LogCd("task-exception-quarantine-" + requested, 8f,
+                    "task-coordinator: SKIP temporal " + AutonomyIntentName(requested)
+                    + "; reintento en " + Math.Max(0L, retryAtMs - requestNowMs) + " ms");
+                return false;
+            }
+
+            // Las tareas de emergencia normalmente pueden saltarse el filtro de perfil.
+            // Follow es una excepción deliberada: no se desvía para rescatar terceros ni
+            // huye de forma general. La excepción de Flee queda reservada al último
+            // fallback de StormSafety, que sí debe recuperar el combate/huida normales.
+            if (IsFollowOwnerProfile()
+                && (requested == AutonomyIntent.Rescue
+                    || (requested == AutonomyIntent.Flee
+                        && !(temporalStormSafetyActive && temporalStormFallbackDefenseActive))))
+            {
+                coordinatedTaskLastBlockReason = "Follow no habilita rescate ni huida general";
+                LogCd("task-follow-deny-" + requested, 10f,
+                    "task-coordinator: DENY " + AutonomyIntentName(requested)
+                    + "; Follow solo permite seguimiento, defensa reactiva y supervivencia médica/ambiental");
+                return false;
+            }
+
             if (!IsTaskEnabledForProfile(requested) && !IsTaskEmergency(requested))
             {
                 coordinatedTaskLastBlockReason = "tarea no habilitada para rol/orden";
@@ -504,6 +802,14 @@ namespace CompanionsMod
 
                 if (current != AutonomyIntent.None)
                 {
+                    if (current == AutonomyIntent.Deposit && IsTaskCommandOverride(requested))
+                    {
+                        // Seguir/Pausa/Escolta interrumpe la descarga sin dejar un
+                        // deliveringToOwner/depositing antiguo ni la tapa abierta.
+                        // El marcador persistente permite retomarla en Work.
+                        TaskCoordinatorCancelDepositTransientState(
+                            "la orden explícita " + AutonomyIntentName(requested) + " interrumpió el depósito");
+                    }
                     if (current == AutonomyIntent.CorpseSalvage && job == Job.Skin)
                     {
                         skinAccessNeedsRevalidation = IsGuardWorkProfile();
@@ -511,7 +817,13 @@ namespace CompanionsMod
                         skinSuspendedByPriority = true;
                         if (IsGuardWorkProfile()) guardSkinExcursion = true;
                     }
-                    if (IsTaskResumable(current)) TaskCoordinatorPushSuspended(current);
+                    bool discardHealthRetreatForStorm = temporalStormSafetyActive
+                        && requested == AutonomyIntent.StormSafety
+                        && current == AutonomyIntent.HealthRetreat;
+                    if (IsTaskResumable(current) && !discardHealthRetreatForStorm)
+                        TaskCoordinatorPushSuspended(current);
+                    else if (discardHealthRetreatForStorm)
+                        coordinatedSuspendedTasks.Remove(AutonomyIntent.HealthRetreat);
                     TaskCoordinatorTrace("PREEMPT " + AutonomyIntentName(current) + " → "
                         + AutonomyIntentName(requested) + "; motivo=" + (reason ?? "prioridad superior"));
                 }
@@ -583,6 +895,8 @@ namespace CompanionsMod
             for (int i = coordinatedSuspendedTasks.Count - 1; i >= 0; i--)
             {
                 AutonomyIntent candidate = coordinatedSuspendedTasks[i];
+                if (TaskCoordinatorIsExceptionQuarantined(candidate,
+                    sapi?.World?.ElapsedMilliseconds ?? 0L)) continue;
                 if (!IsTaskEnabledForProfile(candidate) || !IsCoordinatedTaskRuntimeValid(candidate))
                 {
                     coordinatedSuspendedTasks.RemoveAt(i);
@@ -631,6 +945,12 @@ namespace CompanionsMod
 
         bool TaskCoordinatorCanAttemptSkin()
         {
+            if (HasStorageOverflowPending())
+            {
+                LogCd("skin-blocked-by-storage-overflow", 15f,
+                    "pospongo cualquier nuevo desollado mientras haya botín desbordado pendiente de descarga");
+                return false;
+            }
             if (job == Job.Skin && skinAccessNeedsRevalidation && skinResumeAccessRetryTimer > 0f)
                 return false;
             if (coordinatedTaskOwner == AutonomyIntent.Deposit && depositing
@@ -684,7 +1004,6 @@ namespace CompanionsMod
             {
                 case AutonomyIntent.None:
                 case AutonomyIntent.CorpseSalvage:
-                case AutonomyIntent.FollowOwner:
                 case AutonomyIntent.EscortOwner:
                 case AutonomyIntent.GuardPatrol:
                 case AutonomyIntent.GuardVisit:
@@ -730,6 +1049,9 @@ namespace CompanionsMod
                 TaskCoordinatorResumeSuspended();
             }
             coordinatedSuspendedTasks.Remove(task);
+            coordinatedTaskRetryAfterMs.Remove(task);
+            coordinatedTaskFailureCounts.Remove(task);
+            coordinatedTaskLastFailureAtMs.Remove(task);
         }
 
         void TaskCoordinatorLogRequest(AutonomyIntent task, string reason)
@@ -803,6 +1125,7 @@ namespace CompanionsMod
                 + "; skin=" + skinElapsed.ToString("0.0") + "/" + skinDuration.ToString("0.0") + "s"
                 + "; skinSuspendidoPorMochila=" + skinSuspendedForStorage
                 + "; espaciosLibres=" + FreeStorageSlots()
+                + "; overflowPendiente=" + HasStorageOverflowPending()
                 + "; loot=" + CountLoot()
                 + "; entrega=" + deliveringToOwner
                 + "; entregaReintento=" + ownerDeliveryRetryTimer.ToString("0.0") + "s"
@@ -831,16 +1154,35 @@ namespace CompanionsMod
 
         void TaskCoordinatorHandleException(string source, Exception ex)
         {
+            AutonomyIntent failedTask = coordinatedTaskOwner;
             coordinatedTaskState = CoordinatedTaskState.Blocked;
             coordinatedTaskLastBlockReason = "excepción en " + (source ?? "origen desconocido");
+
+            // Only a fault thrown inside the coordinated work dispatcher is attributed
+            // to its current work intent. A global Tick fault may come from navigation,
+            // world awareness or survival while a work owner is merely being retained;
+            // do not quarantine that unrelated task. Emergency ownership is never skipped.
+            bool coordinatedWorkFault = string.Equals(source, "TickCoordinatedWork", StringComparison.Ordinal);
+            bool harvesterReturnFault = string.Equals(source, "GrassWorkReturn", StringComparison.Ordinal)
+                && failedTask == AutonomyIntent.HarvesterWork;
+            bool skippedTask = (coordinatedWorkFault || harvesterReturnFault)
+                && TaskCoordinatorCanQuarantineException(failedTask);
+            if (skippedTask) TaskCoordinatorQuarantineFailedTask(failedTask, source);
+
+            try { NotifyTaskRecoveryError(skippedTask); }
+            catch (Exception noticeException)
+            {
+                Log("TASK-DIAG CHAT-NOTICE-FAIL: no pude avisar al propietario: " + noticeException.Message);
+            }
+
             if (coordinatedTaskErrorCooldown > 0f)
             {
                 coordinatedTaskSuppressedExceptions++;
                 return;
             }
             coordinatedTaskErrorCooldown = 5f;
-            string active = coordinatedTaskOwner == AutonomyIntent.None
-                ? "ninguna" : AutonomyIntentName(coordinatedTaskOwner);
+            string active = failedTask == AutonomyIntent.None
+                ? "ninguna" : AutonomyIntentName(failedTask);
             double freeSlots = comp == null || comp.GearInventory == null ? -1d : FreeStorageSlots();
             string position = entity == null ? "-" : entity.Pos.XYZ.ToString();
             Log("TASK-DIAG EXCEPTION: origen=" + source + "; tarea=" + active
@@ -956,6 +1298,10 @@ namespace CompanionsMod
                     + "; se invalidan solo los datos de ruta; la asignación no fuerza depósito");
             }
 
+            // La señal representa una pila real que no cupo, no una estimación genérica.
+            // Se recalcula en cada tick para limpiar automáticamente una mochila vaciada.
+            bool storageOverflowPending = order == CompanionOrder.Work && HasStorageOverflowPending();
+
             // El cierre de una orden de corte de hierba tiene que vaciar la mochila aunque
             // aún queden muchos espacios libres. Este flujo conserva el botín si no hay
             // cofre asignado o el asignado no admite la carga; nunca busca sustitutos.
@@ -1050,14 +1396,16 @@ namespace CompanionsMod
                 autoDepositTimer = AutoDepositInterval;
             }
 
-            if (job == Job.Skin && FreeStorageSlots() < 2 && !skinSuspendedForStorage)
+            if (job == Job.Skin && (FreeStorageSlots() < 2 || storageOverflowPending) && !skinSuspendedForStorage)
             {
                 skinSuspendedForStorage = true;
                 SetHeld(null);
                 StopNav();
-                TaskCoordinatorSuspendCurrent("capacidad insuficiente; depósito puede interrumpir el desollado y luego retomarlo");
+                TaskCoordinatorSuspendCurrent(storageOverflowPending
+                    ? "una pila no cupo; suspendo el desollado y conservaré el mismo cadáver hasta descargar"
+                    : "capacidad insuficiente; depósito puede interrumpir el desollado y luego retomarlo");
             }
-            else if (skinSuspendedForStorage && FreeStorageSlots() >= 2)
+            else if (skinSuspendedForStorage && FreeStorageSlots() >= 2 && !storageOverflowPending)
             {
                 skinSuspendedForStorage = false;
                 skinAccessNeedsRevalidation = IsGuardWorkProfile();
@@ -1131,13 +1479,14 @@ namespace CompanionsMod
 
             // Si el inventario impide terminar el cadáver, solo logística necesaria
             // puede tomar el control. Si no existe cofre, conserva el objetivo y espera.
-            if (skinSuspendedForStorage && FreeStorageSlots() < 2)
+            if (skinSuspendedForStorage && (FreeStorageSlots() < 2 || storageOverflowPending))
             {
-                // La suspensión por capacidad no debe ocultar la entrega al dueño que
-                // ya existe para el Cosechador. Si está cerca, vaciamos parte de la carga
-                // por el mismo coordinador y luego reanudamos el cadáver conservado.
-                if (!depositing && TaskCoordinatorTryDeliverLootToNearbyOwner(
-                    "desollado suspendido por capacidad; entregar al dueño cercano"))
+                // Si existe un cofre asignado y la pila concreta desbordó, ese destino
+                // explícito tiene prioridad sobre la entrega oportunista al propietario.
+                // Sin cofre, el Cosechador conserva su modalidad de entrega al dueño.
+                if (!depositing && (comp.StoragePos == null || !storageOverflowPending)
+                    && TaskCoordinatorTryDeliverLootToNearbyOwner(
+                        "desollado suspendido por capacidad/desbordamiento; entregar al dueño cercano"))
                 {
                     LogWorkDiagnostic(role, order);
                     return;
@@ -1169,13 +1518,90 @@ namespace CompanionsMod
                     return;
                 }
 
-                TaskCoordinatorSetBlocked(AutonomyIntent.CorpseSalvage,
-                    comp.StoragePos == null
-                        ? "cadáver conservado, pero falta un cofre accesible o espacio libre"
-                        : "cadáver conservado; depósito no disponible hasta que termine el bloqueo del cofre");
-                StopNav();
-                SetHeld(null);
-                HoldPosition();
+                if (storageOverflowPending)
+                {
+                    // No hay cofre asignado o el único destino está en cooldown. Deposit
+                    // conserva la espera mediante la marca persistente, sin dejar un
+                    // propietario CorpseSalvage bloqueado ni apagar otras emergencias.
+                    if (coordinatedTaskOwner != AutonomyIntent.Deposit)
+                        TaskCoordinatorTryClaim(AutonomyIntent.Deposit,
+                            "esperar destino para descargar desbordamiento durante desollado", false, true);
+                    if (coordinatedTaskOwner == AutonomyIntent.Deposit)
+                    {
+                        TaskCoordinatorSetBlocked(AutonomyIntent.Deposit,
+                            comp.StoragePos == null
+                                ? "desollado suspendido; esperando asignación de cofre para el botín desbordado"
+                                : "desollado suspendido; esperando reintento del único cofre asignado");
+                        StopNav();
+                        SetHeld(null);
+                        HoldPosition();
+                    }
+                }
+                else
+                {
+                    TaskCoordinatorSetBlocked(AutonomyIntent.CorpseSalvage,
+                        comp.StoragePos == null
+                            ? "cadáver conservado, pero falta un cofre accesible o espacio libre"
+                            : "cadáver conservado; depósito no disponible hasta que termine el bloqueo del cofre");
+                    StopNav();
+                    SetHeld(null);
+                    HoldPosition();
+                }
+                LogWorkDiagnostic(role, order);
+                return;
+            }
+
+            // Desbordamiento real fuera del desollado: detener cualquier producción y
+            // entregar la carga por el coordinador común, sin depender de FreeStorageSlots().
+            if (order == CompanionOrder.Work && storageOverflowPending && HasLoot())
+            {
+                if (!depositing && comp.StoragePos == null && role == CompanionRole.Harvester
+                    && TaskCoordinatorTryDeliverLootToNearbyOwner(
+                        "desbordamiento real sin cofre asignado; entrega al propietario cercano"))
+                {
+                    LogWorkDiagnostic(role, order);
+                    return;
+                }
+
+                if (CanDeposit())
+                {
+                    if (!depositing)
+                    {
+                        depositing = true;
+                        TaskCoordinatorLogRequest(AutonomyIntent.Deposit,
+                            "desbordamiento real detectado; iniciar descarga aunque queden ranuras equivalentes");
+                    }
+                    if (TaskCoordinatorTryClaim(AutonomyIntent.Deposit,
+                        "descargar pila desbordada antes de continuar cualquier trabajo", false, true))
+                    {
+                        RecordAutonomyIntent(AutonomyIntent.Deposit);
+                        DoDeposit();
+                        LogWorkDiagnostic(role, order);
+                        return;
+                    }
+                }
+
+                // Sin cofre o durante cooldown, Deposit queda bloqueado pero sigue siendo
+                // runtime-válido por la marca persistente. Una asignación nueva/reintento
+                // lo despierta; las emergencias y las órdenes explícitas lo pueden preemptar.
+                if (comp.StoragePos == null && storageSearchTimer <= 0f)
+                {
+                    storageSearchTimer = 30f;
+                    Say("msg-storage-assign-required", 120);
+                }
+                if (coordinatedTaskOwner != AutonomyIntent.Deposit)
+                    TaskCoordinatorTryClaim(AutonomyIntent.Deposit,
+                        "esperar destino/reintento del desbordamiento de inventario", false, true);
+                if (coordinatedTaskOwner == AutonomyIntent.Deposit)
+                {
+                    string waitReason = comp.StoragePos == null
+                        ? "desbordamiento pendiente; esperando que el jugador asigne un cofre"
+                        : "desbordamiento pendiente; esperando el reintento del único cofre asignado";
+                    TaskCoordinatorSetBlocked(AutonomyIntent.Deposit, waitReason);
+                    StopNav();
+                    SetHeld(null);
+                    HoldPosition();
+                }
                 LogWorkDiagnostic(role, order);
                 return;
             }
@@ -1186,6 +1612,7 @@ namespace CompanionsMod
             if (order == CompanionOrder.Work && role == CompanionRole.Harvester
                 && !depositing && ownerDeliveryRetryTimer <= 0f
                 && HasLoot() && FreeStorageSlots() <= 2
+                && (!storageOverflowPending || comp.StoragePos == null)
                 && PlayerNearSurface(out IServerPlayer nearbyOwner))
             {
                 if (TaskCoordinatorTryClaim(AutonomyIntent.Deposit,
@@ -1210,9 +1637,9 @@ namespace CompanionsMod
                 autoDepositTimer = Math.Max(0f, autoDepositTimer - dtNow);
                 bool storageThreshold = IsStorageAt75Percent();
                 bool inventoryNearlyFull = FreeStorageSlots() <= 2;
-                // El temporizador heredado no autoriza depósitos por sí solo:
-                // nunca enviamos al guardia a un cofre remoto mientras tenga espacio.
-                bool depositDue = storageThreshold || inventoryNearlyFull;
+                // El desbordamiento de una pila concreta prevalece sobre la estimación
+                // genérica de ranuras libres y fuerza la descarga compartida.
+                bool depositDue = storageThreshold || inventoryNearlyFull || storageOverflowPending;
                 if (depositDue && !depositing)
                 {
                     depositing = true;

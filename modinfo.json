@@ -1,4 +1,4 @@
-{
+{{
   "type": "code",
   "modid": "companionsmod",
   "name": "Companions",
@@ -6,7 +6,7 @@
     "Nilsson"
   ],
   "description": "CompanionsMod: NPC companion management, appearance and clothing customization, equipment, combat, navigation, survival, coordination and neural learning systems.",
-  "version": "0.13.1-dev.2",
+  "version": "0.13.2-dev.10",
   "side": "Universal",
   "requiredOnClient": true,
   "requiredOnServer": true,
@@ -14,4 +14,3 @@
     "game": "",
     "survival": ""
   }
-}

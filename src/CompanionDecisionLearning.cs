@@ -82,7 +82,8 @@ namespace CompanionsMod
     internal sealed class CompanionDecisionLearning
     {
         const int Magic = 0x43444C4E; // CDLN
-        const int FormatVersion = 10;
+        const int FormatVersion = 11;
+        const int Version10FormatVersion = 10;
         const int Version9FormatVersion = 9;
         const int Version8FormatVersion = 8;
         const int Version7FormatVersion = 7;
@@ -94,6 +95,7 @@ namespace CompanionsMod
         const int LegacyFormatVersion = 1;
         const int OutcomeCount = 12;
         const int InputCount = 80;
+        const int Version10InputCount = 80;
         const int Version9InputCount = 59;
         const int Version8InputCount = 55;
         const int Version7InputCount = 54;
@@ -105,11 +107,15 @@ namespace CompanionsMod
         const int OutputCount = 2; // probabilidad de fallo y gravedad condicional
         const int DomainCount = 5;
         const int LegacyDomainCount = 4;
+        // Capacidad de los saves v8-v10, antes de ampliar 10 muestras por dominio.
+        const int Version10ExperienceCapacity = 150000;
+        const int Version10DomainExperienceCapacity = Version10ExperienceCapacity / DomainCount;
         const int ActionCount = 16;
         const int ActionFeatureStart = DomainCount;
         const int ContextFeatureStart = DomainCount + ActionCount;
-        const int ExperienceCapacity = 150000;
-        const int DomainExperienceCapacity = ExperienceCapacity / DomainCount;
+        // +50 espacios totales: diez adicionales en cada uno de los cinco dominios.
+        const int DomainExperienceCapacity = 30010;
+        const int ExperienceCapacity = DomainCount * DomainExperienceCapacity;
         // v7 guardaba 100.000 experiencias en cuatro dominios; v6 y anteriores,
         // 65.536. Las cuotas se conservan al migrar y se amplían al nuevo anillo.
         const int Version7ExperienceCapacity = 100000;
@@ -163,7 +169,7 @@ namespace CompanionsMod
         }
 
         readonly SharedModel model = new SharedModel();
-        // 150.000 experiencias, segmentadas en cinco memorias equilibradas de 30.000.
+        // 150.050 experiencias, segmentadas en cinco memorias equilibradas de 30.010.
         readonly byte[] experiences = new byte[ExperienceCapacity * InputCount];
         readonly bool[] experienceFailed = new bool[ExperienceCapacity];
         readonly byte[] experienceSeverity = new byte[ExperienceCapacity];
@@ -184,7 +190,7 @@ namespace CompanionsMod
         readonly double[] brierSum = new double[DomainCount];
         readonly long[] brierCount = new long[DomainCount];
         // Ocho prototipos por dominio/acción permiten estimar si una predicción está
-        // respaldada por contextos parecidos sin escanear las 150k experiencias en A*.
+        // respaldada por contextos parecidos sin escanear las 150.050 experiencias en A*.
         readonly float[] actionPrototypes = new float[DomainCount * ActionCount
             * ConfidencePrototypeCount * ContextFeatureCount];
         readonly int[,] actionPrototypeCounts = new int[DomainCount, ActionCount];
@@ -1176,7 +1182,7 @@ namespace CompanionsMod
                 {
                     byte[] buffer = new byte[8192];
                     int read;
-                    // 150.000 muestras x 80 entradas, más etiquetas y estado Adam,
+                    // 150.050 muestras x 80 entradas, más etiquetas y estado Adam,
                     // permanecen dentro del límite acotado de 16 MiB.
                     while ((read = deflate.Read(buffer, 0, buffer.Length)) > 0)
                     {
@@ -1198,27 +1204,28 @@ namespace CompanionsMod
                     if (version != Version4FormatVersion && version != Version5FormatVersion
                         && version != Version6FormatVersion && version != Version7FormatVersion
                         && version != Version8FormatVersion && version != Version9FormatVersion
-                        && version != FormatVersion)
+                        && version != Version10FormatVersion && version != FormatVersion)
                         return FailDeserialize();
 
                     bool currentInputLayout = version == FormatVersion;
+                    bool version10InputLayout = version == Version10FormatVersion;
                     bool version9InputLayout = version == Version9FormatVersion;
                     bool version8InputLayout = version == Version8FormatVersion;
                     if (version >= Version6FormatVersion)
                     {
                         model.Step = Math.Max(0L, reader.ReadInt64());
-                        if (currentInputLayout) ReadFloatArray(reader, model.W1);
+                        if (currentInputLayout || version10InputLayout) ReadFloatArray(reader, model.W1);
                         else if (version9InputLayout) ReadExpandedVersion9InputMatrix(reader, model.W1);
                         else if (version8InputLayout) ReadExpandedVersion8InputMatrix(reader, model.W1);
                         else ReadExpandedInputMatrix(reader, model.W1);
                         ReadFloatArray(reader, model.B1);
                         ReadFloatArray(reader, model.W2); ReadFloatArray(reader, model.B2);
                         ReadFloatArray(reader, model.W3); ReadFloatArray(reader, model.B3);
-                        if (currentInputLayout) ReadFloatArray(reader, model.M1);
+                        if (currentInputLayout || version10InputLayout) ReadFloatArray(reader, model.M1);
                         else if (version9InputLayout) ReadExpandedVersion9InputMatrix(reader, model.M1);
                         else if (version8InputLayout) ReadExpandedVersion8InputMatrix(reader, model.M1);
                         else ReadExpandedInputMatrix(reader, model.M1);
-                        if (currentInputLayout) ReadFloatArray(reader, model.V1);
+                        if (currentInputLayout || version10InputLayout) ReadFloatArray(reader, model.V1);
                         else if (version9InputLayout) ReadExpandedVersion9InputMatrix(reader, model.V1);
                         else if (version8InputLayout) ReadExpandedVersion8InputMatrix(reader, model.V1);
                         else ReadExpandedInputMatrix(reader, model.V1);
@@ -1237,13 +1244,16 @@ namespace CompanionsMod
 
                     bool typedOutcomes = version >= Version5FormatVersion
                         && version < Version7FormatVersion;
-                    int storedDomainCount = (currentInputLayout || version9InputLayout || version8InputLayout)
+                    int storedDomainCount = (currentInputLayout || version10InputLayout
+                        || version9InputLayout || version8InputLayout)
                         ? DomainCount : LegacyDomainCount;
-                    int maxDomainSamples = (currentInputLayout || version9InputLayout || version8InputLayout)
-                        ? DomainExperienceCapacity
+                    int maxDomainSamples = currentInputLayout ? DomainExperienceCapacity
+                        : (version10InputLayout || version9InputLayout || version8InputLayout)
+                            ? Version10DomainExperienceCapacity
                         : version == Version7FormatVersion ? Version7DomainExperienceCapacity
                         : LegacyDomainExperienceCapacity;
                     int storedInputCount = currentInputLayout ? InputCount
+                        : version10InputLayout ? Version10InputCount
                         : version9InputLayout ? Version9InputCount
                         : version8InputLayout ? Version8InputCount : Version7InputCount;
                     ReadMetricsAndExperiences(reader, raw, typedOutcomes, maxDomainSamples,
@@ -1255,7 +1265,9 @@ namespace CompanionsMod
                 SanitizeRetiredLearningState(preserveSurvival);
                 RebuildActionPrototypes();
                 if (deserializedVersion < Version6FormatVersion) RebuildSharedNetworkFromReplay();
-                // v6-v9 conservaron pesos y Adam. Las migraciones amplían solo las
+                // v6-v11 conservan pesos y Adam. La migración v10 -> v11 cambia
+                // únicamente el límite del replay, sin reiniciar matrices ni optimizador.
+                // Las migraciones antiguas amplían solo las
                 // entradas semánticas nuevas con valores neutrales, preservando lo aprendido.
                 migratedFromLegacy = deserializedVersion < FormatVersion;
                 dirty = migratedFromLegacy;

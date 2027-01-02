@@ -14,6 +14,9 @@ namespace CompanionsMod
         // Daño confirmado puede interrumpir cualquier trabajo dentro del radio efectivo
         // de combate, incluidos atacantes a distancia. No altera el Target Lock normal.
         const double CombatDamageResponseRadius = 25.0d;
+        // Follow solo selecciona amenazas reales dentro de la burbuja inmediata del dueño
+        // o del propio NPC; no convierte el seguimiento en una escolta que persigue a 28 bloques.
+        const double FollowDefenseRadius = 8.0d;
 
         Entity FindNearestRecentDamageThreatForDefense(double radius = CombatDamageResponseRadius)
         {

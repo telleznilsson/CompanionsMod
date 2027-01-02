@@ -51,6 +51,16 @@ namespace CompanionsMod
         const string KeySleepReturnY = "companion:sleepReturnY";
         const string KeySleepReturnZ = "companion:sleepReturnZ";
         const string KeySleepReturnYaw = "companion:sleepReturnYaw";
+        // Identifica cualquier montura de entidad a la que el compañero subió automáticamente
+        // con el propietario. La clave anterior de barco se migra para conservar guardados.
+        const string KeyAutoBoardedMountEntityId = "companionsmod:autoBoardedMountEntityId";
+        const string LegacyKeyAutoBoardedBoatEntityId = "companionsmod:autoBoardedBoatEntityId";
+        const long MountAutoBoardRetryMs = 1000L;
+        const long MountOwnerLeaveGraceMs = 2500L;
+        const double MountOwnerSafeDisembarkDistance = 10.5d;
+        const long MountOrderDiagnosticRepeatMs = 5000L;
+        const long EmergencyDismountRetryMs = 1000L;
+        const long EmergencyDismountBoardCooldownMs = 10000L;
 
         float checkTimer;
         readonly Random rand = new Random();
@@ -78,8 +88,27 @@ namespace CompanionsMod
         bool relocating;
         bool workerPausedForKnockout;
         bool workerPausedForMount;
+        bool boatPassengerAnimationActive;
+        bool boatPassengerAnimationStarted;
+        bool boatPassengerAnimationFailureLogged;
+        long nextMountAutoBoardAttemptMs;
+        long nextMountOrderDiagnosticMs;
+        long mountOwnerLeftSinceMs;
+        long nextEmergencyDismountAttemptMs;
+        long emergencyDismountBoardCooldownUntilMs;
+        long passengerWaterHealthSampleAtMs;
+        float passengerWaterHealthSample = -1f;
+        long nextGearConditionNoticeCheckMs;
         bool wasGalloping;
         float gallopDialogueTimer;
+        bool wasBoatRiding;
+        float boatRideDialogueTimer;
+        int lastBoatRidePhraseIndex = -1;
+        long boatRideMountEntityId;
+        bool wasDragonRiding;
+        float dragonRideDialogueTimer;
+        int lastDragonRidePhraseIndex = -1;
+        long dragonRideMountEntityId;
         EntityTalkUtil clientTalkUtil;
         ICoreClientAPI capiForTalk;
 
@@ -292,6 +321,27 @@ namespace CompanionsMod
                 return null;
             }
             return attacker;
+        }
+
+        /// <summary>
+        /// En Follow, la defensa del propietario queda limitada a su entorno inmediato.
+        /// Si el agresor se aleja, se descarta el foco de asistencia en vez de perseguirlo
+        /// como lo haría Guardian/Escort. Los demás perfiles conservan GetOwnerDefenseThreat().
+        /// </summary>
+        internal Entity GetOwnerDefenseThreat(Entity ownerEntity, double maxDistanceFromOwner)
+        {
+            Entity attacker = GetOwnerDefenseThreat();
+            if (attacker == null) return null;
+            if (ownerEntity != null && ownerEntity.Pos != null
+                && ownerEntity.Pos.Dimension == attacker.Pos.Dimension
+                && ownerEntity.Pos.XYZ.DistanceTo(attacker.Pos.XYZ) <= Math.Max(0d, maxDistanceFromOwner))
+                return attacker;
+
+            // No destruir la memoria compartida aquí: Follow deja de perseguir al
+            // agresor fuera del radio, pero un cambio posterior a Guardian/Escort puede
+            // volver a usar el tiempo de memoria restante. Si vuelve a acercarse, Follow
+            // también podrá responder mientras la amenaza siga vigente.
+            return null;
         }
 
         internal bool IsRetaliatoryHostile(Entity candidate)
@@ -917,6 +967,7 @@ namespace CompanionsMod
             {
                 if ((entity as EntityAgent)?.MountedOn != null)
                     (entity as EntityAgent).TryUnmount();
+                ClearAutoBoardedMount();
                 if (IsHired) entity.Api.ModLoader.GetModSystem<CompanionsModSystem>().ReleaseHire(OwnerUid, entity.EntityId);
                 worker?.Cleanup();
                 DropAllGear();
@@ -963,8 +1014,11 @@ namespace CompanionsMod
             {
                 if (agent.TryUnmount())
                 {
+                    ClearAutoBoardedMount();
                     gallopDialogueTimer = 0f;
                     wasGalloping = false;
+                    ResetBoatRideDialogue();
+                    ResetDragonRideDialogue();
                     Notify(player, Lang.GetL(player.LanguageCode, "companionsmod:msg-dismounted", CompanionDisplayName()));
                 }
                 else Notify(player, Lang.GetL(player.LanguageCode, "companionsmod:msg-dismount-failed"));
@@ -986,7 +1040,7 @@ namespace CompanionsMod
             EntityAgent ownerAgent = player.Entity as EntityAgent;
             IMountable ownerMount = ownerAgent?.MountedOn?.MountSupplier;
             if (ownerMount != null)
-                FindPassengerSeat(ownerMount, agent, ref chosenSeat, ref bestDistance);
+                FindPassengerSeat(ownerMount, agent, ref chosenSeat, ref bestDistance, "manual-owner-mount");
 
             // Si el dueño no está montado, o su montura no tiene asiento libre seguro,
             // buscar una montura cercana. Nunca ocupar asientos capaces de controlarla.
@@ -998,7 +1052,7 @@ namespace CompanionsMod
                 {
                     IMountable mountable = candidate.GetInterface<IMountable>();
                     if (mountable == null) continue;
-                    FindPassengerSeat(mountable, agent, ref chosenSeat, ref bestDistance);
+                    FindPassengerSeat(mountable, agent, ref chosenSeat, ref bestDistance, "manual-nearby");
                 }
             }
 
@@ -1012,32 +1066,515 @@ namespace CompanionsMod
             // conjuntos antes de TryMount evita transferir una orden de movimiento.
             agent.Controls.StopAllMovement();
             agent.ServerControls.StopAllMovement();
-            if (agent.TryMount(chosenSeat))
+            Entity selectedMount = chosenSeat.MountSupplier?.OnEntity;
+            AnimationMetaData selectedAnimation = chosenSeat.SuggestedAnimation;
+            bool mounted = agent.TryMount(chosenSeat);
+            LogMountDiagnostic(
+                "TryMount manual=" + (mounted ? "true" : "false")
+                + "; montura=" + MountEntityLabel(selectedMount)
+                + "; asiento=" + MountSeatLabel(chosenSeat)
+                + "; CanControl=" + chosenSeat.CanControl
+                + "; SuggestedAnimation=" + MountAnimationLabel(selectedAnimation));
+
+            if (mounted)
             {
+                Entity ownerVehicle = ownerAgent?.MountedOn?.MountSupplier?.OnEntity;
+                if (selectedMount != null && ownerVehicle?.EntityId == selectedMount.EntityId)
+                    SetAutoBoardedMount(selectedMount.EntityId);
+                else
+                    ClearAutoBoardedMount();
+
                 gallopDialogueTimer = 0f;
                 wasGalloping = false;
+                ResetBoatRideDialogue();
+                ResetDragonRideDialogue();
                 Notify(player, Lang.GetL(player.LanguageCode, "companionsmod:msg-mounted", CompanionDisplayName()));
             }
             else Notify(player, Lang.GetL(player.LanguageCode, "companionsmod:msg-mount-failed"));
         }
 
-        void FindPassengerSeat(IMountable mountable, EntityAgent passenger,
-            ref IMountableSeat chosenSeat, ref double bestDistance)
+        void SetAutoBoardedMount(long mountEntityId)
         {
-            if (mountable == null || passenger == null || mountable.Seats == null) return;
+            if (entity?.Attributes == null || mountEntityId <= 0L) return;
+            entity.Attributes.SetLong(KeyAutoBoardedMountEntityId, mountEntityId);
+            if (entity.Attributes.HasAttribute(LegacyKeyAutoBoardedBoatEntityId))
+                entity.Attributes.RemoveAttribute(LegacyKeyAutoBoardedBoatEntityId);
+        }
+
+        long GetAutoBoardedMountEntityId()
+        {
+            if (entity?.Attributes == null) return 0L;
+            long mountEntityId = entity.Attributes.GetLong(KeyAutoBoardedMountEntityId, 0L);
+            if (mountEntityId > 0L) return mountEntityId;
+
+            // Migration-only fallback for companions saved by the boat-specific build.
+            long legacyEntityId = entity.Attributes.GetLong(LegacyKeyAutoBoardedBoatEntityId, 0L);
+            if (legacyEntityId > 0L)
+            {
+                entity.Attributes.SetLong(KeyAutoBoardedMountEntityId, legacyEntityId);
+                entity.Attributes.RemoveAttribute(LegacyKeyAutoBoardedBoatEntityId);
+                return legacyEntityId;
+            }
+            return 0L;
+        }
+
+        void ClearAutoBoardedMount()
+        {
+            if (entity?.Attributes != null)
+            {
+                if (entity.Attributes.HasAttribute(KeyAutoBoardedMountEntityId))
+                    entity.Attributes.RemoveAttribute(KeyAutoBoardedMountEntityId);
+                if (entity.Attributes.HasAttribute(LegacyKeyAutoBoardedBoatEntityId))
+                    entity.Attributes.RemoveAttribute(LegacyKeyAutoBoardedBoatEntityId);
+            }
+            mountOwnerLeftSinceMs = 0L;
+            passengerWaterHealthSampleAtMs = 0L;
+            passengerWaterHealthSample = -1f;
+        }
+
+        void LogMountDiagnostic(string message)
+        {
+            if (entity?.Api?.Side != EnumAppSide.Server || string.IsNullOrEmpty(message)) return;
+            entity.Api.Logger.Notification("[Companions #" + entity.EntityId + "] Montura: " + message);
+        }
+
+        static string MountEntityLabel(Entity mountEntity)
+        {
+            if (mountEntity == null) return "(sin-entidad)";
+            return (mountEntity.Code?.ToString() ?? mountEntity.GetType().Name) + "#" + mountEntity.EntityId;
+        }
+
+        static string MountSeatLabel(IMountableSeat seat)
+        {
+            if (seat == null) return "(sin-asiento)";
+            return string.IsNullOrEmpty(seat.SeatId) ? "(sin-id)" : seat.SeatId;
+        }
+
+        static string MountAnimationLabel(AnimationMetaData animation)
+        {
+            return animation == null
+                ? "none"
+                : (animation.Code ?? "(sin-code)") + "/" + (animation.Animation ?? "(sin-animation)");
+        }
+
+        IServerPlayer GetOwnerServerPlayer()
+        {
+            if (!IsHired || string.IsNullOrEmpty(OwnerUid)) return null;
+            return (entity.Api as ICoreServerAPI)?.World.PlayerByUid(OwnerUid) as IServerPlayer;
+        }
+
+        /// <summary>
+        /// Usa la misma interacción vanilla de montar del propietario: cuando el dueño
+        /// ya está sentado en cualquier entidad IMountable y el compañero está en Follow,
+        /// busca un asiento pasivo libre en esa misma montura. No depende del nombre del
+        /// mob ni crea una ruta/control de montura paralelo.
+        /// </summary>
+        void TryAutoBoardOwnerMount(long nowMs)
+        {
+            if (!IsHired || nowMs < nextMountAutoBoardAttemptMs
+                || nowMs < emergencyDismountBoardCooldownUntilMs) return;
+
+            EntityAgent companionAgent = entity as EntityAgent;
+            if (companionAgent == null || companionAgent.MountedOn != null) return;
+            nextMountAutoBoardAttemptMs = nowMs + MountAutoBoardRetryMs;
+
+            IServerPlayer owner = GetOwnerServerPlayer();
+            EntityAgent ownerAgent = owner?.Entity as EntityAgent;
+            if (ownerAgent?.MountedOn == null) return;
+
+            IMountable ownerMount = ownerAgent.MountedOn.MountSupplier;
+            Entity mountEntity = ownerMount?.OnEntity;
+            if (ownerMount == null || mountEntity == null)
+            {
+                if (nowMs >= nextMountOrderDiagnosticMs)
+                {
+                    nextMountOrderDiagnosticMs = nowMs + MountOrderDiagnosticRepeatMs;
+                    LogMountDiagnostic(
+                        "propietario montado pero sin IMountable accesible; MountedOn="
+                        + ownerAgent.MountedOn.GetType().FullName
+                        + "; MountSupplier="
+                        + (ownerAgent.MountedOn.MountSupplier == null
+                            ? "null"
+                            : ownerAgent.MountedOn.MountSupplier.GetType().FullName)
+                        + "; la detección genérica no puede enumerar asientos de esa montura.");
+                }
+                return;
+            }
+
+            if (mountEntity.World != entity.World || mountEntity.Pos.Dimension != entity.Pos.Dimension)
+            {
+                if (nowMs >= nextMountOrderDiagnosticMs)
+                {
+                    nextMountOrderDiagnosticMs = nowMs + MountOrderDiagnosticRepeatMs;
+                    LogMountDiagnostic(
+                        "montura IMountable del propietario encontrada, pero está en otro mundo/dimensión; "
+                        + "montura=" + MountEntityLabel(mountEntity)
+                        + "; mismaMundo=" + (mountEntity.World == entity.World)
+                        + "; dimensiónMontura=" + mountEntity.Pos.Dimension
+                        + "; dimensiónNPC=" + entity.Pos.Dimension);
+                }
+                return;
+            }
+
+            if (Order != CompanionOrder.Follow)
+            {
+                if (nowMs >= nextMountOrderDiagnosticMs)
+                {
+                    nextMountOrderDiagnosticMs = nowMs + MountOrderDiagnosticRepeatMs;
+                    LogMountDiagnostic(
+                        "auto-board omitido por orden=" + Order
+                        + "; montura del propietario=" + MountEntityLabel(mountEntity)
+                        + "; la subida automática requiere Follow/Guardian-Escort.");
+                }
+                return;
+            }
+
+            // Este callback ocurre antes de worker.Tick(). EnterPassengerMode() llama
+            // ResetAll() y reinicia el coordinador, así que comprobar el permiso aquí
+            // es imprescindible: nunca se debe subir por delante de WaterEscape,
+            // HealthRetreat, StormSafety, una respuesta Combat/Flee o una recuperación.
+            // El intento se reprograma normalmente y se repetirá cuando la emergencia
+            // haya terminado; Follow y Guardian/Escort conservan el autoembarque.
+            string boardBlockReason = null;
+            if (worker == null || !worker.CanAutoBoardOwnerMount(out boardBlockReason))
+            {
+                if (nowMs >= nextMountOrderDiagnosticMs)
+                {
+                    nextMountOrderDiagnosticMs = nowMs + MountOrderDiagnosticRepeatMs;
+                    LogMountDiagnostic(
+                        "auto-board aplazado por prioridad del trabajador; motivo="
+                        + (worker == null ? "trabajador todavía no inicializado" : boardBlockReason)
+                        + "; montura=" + MountEntityLabel(mountEntity)
+                        + "; se reintentará después de la emergencia.");
+                }
+                return;
+            }
+
+            IMountableSeat chosenSeat = null;
+            double bestDistance = double.MaxValue;
+            FindPassengerSeat(ownerMount, companionAgent, ref chosenSeat, ref bestDistance, "auto-owner-mount");
+            if (chosenSeat == null)
+            {
+                // El reintento de asiento continúa siendo cada segundo, pero el diagnóstico
+                // se limita al mismo intervalo de montaje para no inundar el log cuando
+                // un barco no ofrece asiento pasivo o todos están ocupados.
+                if (nowMs >= nextMountOrderDiagnosticMs)
+                {
+                    nextMountOrderDiagnosticMs = nowMs + MountOrderDiagnosticRepeatMs;
+                    LogMountDiagnostic(
+                        "auto-board sin asiento pasivo disponible; montura=" + MountEntityLabel(mountEntity)
+                        + "; número de asientos=" + (ownerMount.Seats?.Length ?? 0)
+                        + "; el intento se repetirá sin reclamar ni alterar el coordinador.");
+                }
+                return;
+            }
+
+            AnimationMetaData suggested = chosenSeat.SuggestedAnimation;
+            // TryMount copia los controles actuales del NPC; vaciarlos evita que el
+            // pasajero transfiera una orden A*/Follow al sistema de control de la montura.
+            companionAgent.Controls.StopAllMovement();
+            companionAgent.ServerControls.StopAllMovement();
+            bool mounted = companionAgent.TryMount(chosenSeat);
+            LogMountDiagnostic(
+                "TryMount auto=" + (mounted ? "true" : "false")
+                + "; montura=" + MountEntityLabel(mountEntity)
+                + "; asiento=" + MountSeatLabel(chosenSeat)
+                + "; CanControl=" + chosenSeat.CanControl
+                + "; SuggestedAnimation=" + MountAnimationLabel(suggested));
+            if (!mounted) return;
+
+            SetAutoBoardedMount(mountEntity.EntityId);
+            mountOwnerLeftSinceMs = 0L;
+            Notify(owner, Lang.GetL(owner.LanguageCode, "companionsmod:msg-mounted", CompanionDisplayName()));
+        }
+
+        /// <summary>
+        /// Mantiene al NPC a bordo mientras el dueño sigue en la misma montura. Si el
+        /// dueño llega a suelo seco cerca de ella, el companion se baja tras un margen
+        /// breve para permitir cambios de asiento. Si el dueño cae al agua, sigue en el
+        /// aire o queda lejos, no se expulsa al pasajero durante el trayecto.
+        /// </summary>
+        void UpdateAutoBoardedMountPassenger(EntityAgent companionAgent, long nowMs)
+        {
+            if (companionAgent == null || companionAgent.MountedOn == null) return;
+
+            long trackedMountId = GetAutoBoardedMountEntityId();
+            if (trackedMountId <= 0L) return;
+
+            Entity currentMount = companionAgent.MountedOn.MountSupplier?.OnEntity;
+            if (currentMount == null || currentMount.EntityId != trackedMountId)
+            {
+                ClearAutoBoardedMount();
+                return;
+            }
+
+            IServerPlayer owner = GetOwnerServerPlayer();
+            EntityAgent ownerAgent = owner?.Entity as EntityAgent;
+            // Si el propietario está desconectado no desmontamos al compañero de una
+            // montura que puede seguir transportándolo.
+            if (ownerAgent == null)
+            {
+                mountOwnerLeftSinceMs = 0L;
+                return;
+            }
+
+            Entity ownerVehicle = ownerAgent.MountedOn?.MountSupplier?.OnEntity;
+            if (ownerVehicle != null && ownerVehicle.EntityId == trackedMountId)
+            {
+                mountOwnerLeftSinceMs = 0L;
+                return;
+            }
+
+            // En barcos, el dueño puede bajar a tierra y seguir caminando más allá
+            // del radio de proximidad antes de que termine el margen de 2.5 s. Exigir
+            // que permanezca a 10.5 bloques reiniciaba el temporizador continuamente y
+            // dejaba al compañero atrapado como pasajero. Para barcos basta confirmar
+            // que el dueño ya está en suelo seco y en la misma dimensión; el margen de
+            // proximidad se conserva para caballos, dragones y otras monturas.
+            // OnGround sigue evitando expulsar al pasajero mientras el dueño cae o vuela.
+            bool isBoat = IsBoatMount(currentMount);
+            bool ownerOnSafeGround = ownerAgent.MountedOn == null && ownerAgent.OnGround
+                && !ownerAgent.Swimming && !ownerAgent.FeetInLiquid
+                && ownerAgent.Pos.Dimension == currentMount.Pos.Dimension;
+            bool ownerNearMount = ownerAgent.Pos.XYZ.DistanceTo(currentMount.Pos.XYZ)
+                <= MountOwnerSafeDisembarkDistance;
+            bool disembarkSafe = ownerOnSafeGround && (isBoat || ownerNearMount);
+
+            if (mountOwnerLeftSinceMs <= 0L)
+            {
+                if (!disembarkSafe) return;
+
+                mountOwnerLeftSinceMs = nowMs;
+                return;
+            }
+            if (!disembarkSafe)
+            {
+                mountOwnerLeftSinceMs = 0L;
+                return;
+            }
+            if (nowMs - mountOwnerLeftSinceMs < MountOwnerLeaveGraceMs) return;
+
+            if (companionAgent.TryUnmount())
+            {
+                ClearAutoBoardedMount();
+                LogMountDiagnostic(
+                    "desmontaje automático completado; montura=" + MountEntityLabel(currentMount)
+                    + "; propietario en suelo seco.");
+            }
+            else
+            {
+                // Reintento espaciado si el asiento/mod de montura aplaza el desmontaje.
+                mountOwnerLeftSinceMs = nowMs - MountOwnerLeaveGraceMs + 1000L;
+                LogMountDiagnostic(
+                    "TryUnmount automático rechazado por la montura=" + MountEntityLabel(currentMount)
+                    + "; se reintentará.");
+            }
+        }
+
+        /// <summary>
+        /// Algunos barcos (incluido game:boat-sailed-oak en VS 1.22.8) dejan
+        /// SuggestedAnimation vacío en sus asientos. En ese caso el registro dinámico
+        /// de sitboatidle ya existe en el helper, pero doMount no recibe una animación
+        /// que pueda iniciar. Aplicamos una postura de respaldo solo a barcos y solo
+        /// cuando el asiento no propone su propia animación; otras monturas siguen
+        /// usando exclusivamente el comportamiento que ofrece su asiento.
+        /// </summary>
+        static bool IsBoatMount(Entity mountEntity)
+        {
+            if (mountEntity == null) return false;
+            string mountCode = mountEntity.Code?.Path ?? string.Empty;
+            string mountType = mountEntity.GetType().Name ?? string.Empty;
+            return mountCode.IndexOf("boat", StringComparison.OrdinalIgnoreCase) >= 0
+                || mountType.IndexOf("Boat", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        void UpdateBoatPassengerAnimation(EntityAgent passengerAgent)
+        {
+            IMountableSeat seat = passengerAgent?.MountedOn;
+            Entity mountEntity = seat?.MountSupplier?.OnEntity;
+            bool isBoat = IsBoatMount(mountEntity);
+            bool useFallback = seat != null && isBoat
+                && seat.SuggestedAnimation == null;
+
+            if (useFallback)
+            {
+                bool animationActive = entity.AnimManager?.IsAnimationActive("sitboatidle") == true;
+                if (!animationActive && entity.AnimManager != null)
+                {
+                    animationActive = entity.AnimManager.StartAnimation("sitboatidle");
+                    if (!animationActive && !boatPassengerAnimationFailureLogged)
+                    {
+                        LogMountDiagnostic("no pude iniciar sitboatidle en el asiento de barco sin SuggestedAnimation; montura="
+                            + MountEntityLabel(mountEntity) + "; asiento=" + seat.SeatId);
+                        boatPassengerAnimationFailureLogged = true;
+                    }
+                }
+
+                if (animationActive && !boatPassengerAnimationStarted)
+                {
+                    LogMountDiagnostic("postura de pasajero de barco iniciada como respaldo; montura="
+                        + MountEntityLabel(mountEntity) + "; asiento=" + seat.SeatId
+                        + "; animación=sitboatidle; SuggestedAnimation vacío");
+                }
+                boatPassengerAnimationStarted = animationActive;
+                if (animationActive) boatPassengerAnimationFailureLogged = false;
+                boatPassengerAnimationActive = true;
+                return;
+            }
+
+            if (boatPassengerAnimationActive)
+            {
+                if (boatPassengerAnimationStarted)
+                    entity.AnimManager?.StopAnimation("sitboatidle");
+                boatPassengerAnimationActive = false;
+                if (boatPassengerAnimationStarted)
+                    LogMountDiagnostic("postura de respaldo sitboatidle detenida; el pasajero dejó el asiento de barco sin animación sugerida");
+                boatPassengerAnimationStarted = false;
+                boatPassengerAnimationFailureLogged = false;
+            }
+        }
+
+        bool TryEmergencyDismountPassenger(EntityAgent passengerAgent, long nowMs)
+        {
+            if (!IsHired || passengerAgent == null || passengerAgent.MountedOn == null)
+            {
+                passengerWaterHealthSampleAtMs = 0L;
+                passengerWaterHealthSample = -1f;
+                return false;
+            }
+
+            EntityBehaviorHealth health = entity.GetBehavior<EntityBehaviorHealth>();
+            bool criticalHealth = health != null && health.MaxHealth > 0f
+                && health.Health / health.MaxHealth <= CompanionWorker.HealthRetreatStart;
+            bool confirmedWaterDamage = false;
+            bool exposedToWater = passengerAgent.Swimming && passengerAgent.FeetInLiquid;
+
+            // Do not dismount merely because a passenger is on a boat in water. Treat
+            // this as a water emergency only after health actually falls while the
+            // passenger is both swimming and touching liquid.
+            if (exposedToWater && health != null && health.MaxHealth > 0f)
+            {
+                if (passengerWaterHealthSampleAtMs <= 0L || passengerWaterHealthSample < 0f)
+                {
+                    passengerWaterHealthSampleAtMs = nowMs;
+                    passengerWaterHealthSample = health.Health;
+                }
+                else if (nowMs - passengerWaterHealthSampleAtMs >= 1000L)
+                {
+                    confirmedWaterDamage = passengerWaterHealthSample - health.Health >= 0.5f;
+                    passengerWaterHealthSampleAtMs = nowMs;
+                    passengerWaterHealthSample = health.Health;
+                }
+            }
+            else
+            {
+                passengerWaterHealthSampleAtMs = 0L;
+                passengerWaterHealthSample = -1f;
+            }
+
+            if (!criticalHealth && !confirmedWaterDamage) return false;
+            if (nowMs < nextEmergencyDismountAttemptMs) return false;
+            nextEmergencyDismountAttemptMs = nowMs + EmergencyDismountRetryMs;
+
+            Entity currentMount = passengerAgent.MountedOn.MountSupplier?.OnEntity;
+            string reason = criticalHealth ? "salud por debajo del umbral de retirada médica"
+                : "daño confirmado mientras nadaba con los pies en líquido";
+            if (!passengerAgent.TryUnmount())
+            {
+                LogMountDiagnostic("desmontaje de emergencia rechazado por la montura="
+                    + MountEntityLabel(currentMount) + "; motivo=" + reason
+                    + "; se reintentará en " + EmergencyDismountRetryMs + " ms");
+                return false;
+            }
+
+            ClearAutoBoardedMount();
+            emergencyDismountBoardCooldownUntilMs = nowMs + EmergencyDismountBoardCooldownMs;
+            nextEmergencyDismountAttemptMs = nowMs + EmergencyDismountRetryMs;
+            wasGalloping = false;
+            gallopDialogueTimer = 0f;
+            ResetBoatRideDialogue();
+            ResetDragonRideDialogue();
+            LogMountDiagnostic("desmontaje de emergencia completado; montura="
+                + MountEntityLabel(currentMount) + "; motivo=" + reason
+                + "; se suspende el reembarque automático durante "
+                + EmergencyDismountBoardCooldownMs + " ms para que supervivencia recupere el control");
+
+            IServerPlayer owner = GetOwnerServerPlayer();
+            if (owner != null)
+            {
+                Notify(owner, Lang.GetL(owner.LanguageCode,
+                    "companionsmod:msg-guard-health-retreat", CompanionDisplayName()));
+            }
+            return true;
+        }
+
+        void FindPassengerSeat(IMountable mountable, EntityAgent passenger,
+            ref IMountableSeat chosenSeat, ref double bestDistance, string context)
+        {
+            if (mountable == null || passenger == null) return;
+            IMountableSeat[] seats = mountable.Seats;
             Entity mountEntity = mountable.OnEntity;
-            if (mountEntity == null || !mountEntity.Alive) return;
+            if (mountEntity == null || !mountEntity.Alive)
+            {
+                LogMountDiagnostic("scan=" + context + "; IMountable sin entidad viva asociada.");
+                return;
+            }
 
             double distance = passenger.Pos.XYZ.DistanceTo(mountEntity.Pos.XYZ);
-            if (distance > 8.5) return;
-
-            foreach (IMountableSeat seat in mountable.Seats)
+            LogMountDiagnostic(
+                "scan=" + context + "; montura=" + MountEntityLabel(mountEntity)
+                + "; distanciaNPC=" + distance.ToString("0.00")
+                + "; asientos=" + (seats?.Length ?? 0));
+            if (seats == null || seats.Length == 0 || distance > 8.5)
             {
-                if (seat == null || seat.Passenger != null || seat.CanControl) continue;
-                if (!seat.CanMount(passenger)) continue;
+                if (distance > 8.5)
+                    LogMountDiagnostic("scan=" + context + "; fuera del radio de búsqueda de asiento (8.5 bloques).");
+                return;
+            }
+
+            for (int i = 0; i < seats.Length; i++)
+            {
+                IMountableSeat seat = seats[i];
+                if (seat == null)
+                {
+                    LogMountDiagnostic("scan=" + context + "; asiento[" + i + "]=null");
+                    continue;
+                }
+
+                Entity occupant = seat.Passenger;
+                bool canControl = seat.CanControl;
+                AnimationMetaData suggested = seat.SuggestedAnimation;
+                string canMountResult;
+                bool canMount = false;
+                if (canControl) canMountResult = "omitido-asiento-controlador";
+                else if (occupant != null && occupant != passenger) canMountResult = "omitido-ocupado#" + occupant.EntityId;
+                else
+                {
+                    try
+                    {
+                        canMount = seat.CanMount(passenger);
+                        canMountResult = canMount ? "true" : "false";
+                    }
+                    catch (Exception exception)
+                    {
+                        canMountResult = "excepcion:" + exception.GetType().Name;
+                    }
+                }
+
+                LogMountDiagnostic(
+                    "scan=" + context + "; asiento[" + i + "]=" + MountSeatLabel(seat)
+                    + "; ocupado=" + (occupant == null ? "no" : "#" + occupant.EntityId)
+                    + "; CanControl=" + canControl
+                    + "; CanMount=" + canMountResult
+                    + "; SuggestedAnimation=" + MountAnimationLabel(suggested));
+
+                if (canControl || (occupant != null && occupant != passenger) || !canMount) continue;
                 if (distance >= bestDistance) continue;
                 bestDistance = distance;
                 chosenSeat = seat;
+                LogMountDiagnostic(
+                    "scan=" + context + "; asiento candidato aceptado=" + MountSeatLabel(seat)
+                    + "; montura=" + MountEntityLabel(mountEntity));
             }
         }
 
@@ -1047,6 +1584,129 @@ namespace CompanionsMod
         }
 
         internal string ContractReminderDisplayName => CompanionDisplayName();
+
+        /// <summary>
+        /// Revisa el desgaste del equipo sin depender del tick del trabajador; también funciona
+        /// durante el modo pasajero. Se emite un único aviso por día de juego y se agrupan todas
+        /// las familias que estén realmente cerca de romperse para no saturar el chat.
+        /// </summary>
+        void TickGearConditionNotices(long nowMs)
+        {
+            if (!IsHired || !entity.Alive || nowMs < nextGearConditionNoticeCheckMs) return;
+            nextGearConditionNoticeCheckMs = nowMs + 10000L;
+
+            if (entity.World?.Calendar == null) return;
+            const string noticeDayAttribute = "companion:gearConditionNoticeDay";
+            int today = (int)Math.Floor(entity.World.Calendar.TotalDays);
+            if (entity.Attributes.GetInt(noticeDayAttribute, -1) == today) return;
+
+            IServerPlayer owner = GetOwnerServerPlayer();
+            if (owner == null) return;
+
+            InventoryGeneric inventory = GearInventory;
+            if (inventory == null) return;
+
+            var categories = new List<string>(4);
+            bool nearBreakingWeapon = false;
+            bool nearBreakingBow = false;
+            bool nearBreakingShield = false;
+            bool nearBreakingArmor = false;
+
+            // Mantener la misma población de candidatos que usa el selector de armas:
+            // hotbar + almacenamiento activo. Los arcos y escudos se clasifican aparte.
+            int storageCapacity = CompanionGear.StorageCapacity(inventory);
+            for (int i = 0; i < CompanionGear.HotbarCount && !nearBreakingWeapon; i++)
+            {
+                ItemStack stack = inventory[CompanionGear.HotbarStart + i]?.Itemstack;
+                if (IsNearBreakingWeapon(stack)) nearBreakingWeapon = true;
+            }
+            for (int i = 0; i < storageCapacity && !nearBreakingWeapon; i++)
+            {
+                ItemStack stack = inventory[CompanionGear.StorageStart + i]?.Itemstack;
+                if (IsNearBreakingWeapon(stack)) nearBreakingWeapon = true;
+            }
+
+            // Arco dedicado y ubicaciones de respaldo reconocidas por el sistema de combate.
+            if (inventory.Count > CompanionGear.BowSlot)
+                nearBreakingBow = IsNearBreakingBow(inventory[CompanionGear.BowSlot]?.Itemstack);
+            for (int i = 0; i < CompanionGear.HotbarCount && !nearBreakingBow; i++)
+            {
+                nearBreakingBow = IsNearBreakingBow(inventory[CompanionGear.HotbarStart + i]?.Itemstack);
+            }
+            for (int i = 0; i < storageCapacity && !nearBreakingBow; i++)
+            {
+                nearBreakingBow = IsNearBreakingBow(inventory[CompanionGear.StorageStart + i]?.Itemstack);
+            }
+
+            // El escudo puede estar en la segunda mano o guardado en cualquier otra ranura;
+            // el combatiente lo puede localizar en ambas ubicaciones.
+            for (int i = 0; i < inventory.Count && !nearBreakingShield; i++)
+            {
+                ItemStack stack = inventory[i]?.Itemstack;
+                nearBreakingShield = CompanionGear.IsShieldItem(stack?.Collectible)
+                    && IsNearBreaking(stack);
+            }
+
+            for (int i = CompanionGear.Armor1; i <= CompanionGear.Armor3 && !nearBreakingArmor; i++)
+            {
+                nearBreakingArmor = IsNearBreaking(inventory[i]?.Itemstack);
+            }
+
+            if (nearBreakingWeapon) categories.Add("weapon");
+            if (nearBreakingBow) categories.Add("bow");
+            if (nearBreakingShield) categories.Add("shield");
+            if (nearBreakingArmor) categories.Add("armor");
+            if (categories.Count == 0) return;
+
+            string warning = CompanionGearConditionDialogue.BuildLine(owner.LanguageCode, categories);
+            Notify(owner, CompanionDisplayName() + ": «" + warning + "»");
+            entity.Attributes.SetInt(noticeDayAttribute, today);
+            entity.WatchedAttributes.MarkPathDirty(noticeDayAttribute);
+            CompanionSounds.Talk(entity, "Idle");
+            entity.Api.Logger.Notification("[Companions #" + entity.EntityId
+                + "] aviso diario de desgaste enviado; categorías=" + string.Join(",", categories)
+                + "; umbral=20%; día=" + today);
+        }
+
+        static bool IsNearBreakingWeapon(ItemStack stack)
+        {
+            if (stack?.Collectible == null
+                || CompanionGear.IsBowItem(stack.Collectible)
+                || CompanionGear.IsShieldItem(stack.Collectible)) return false;
+
+            // Este es el mismo criterio de poder de ataque que usa FindWeaponSlot(); no
+            // advertir por hachas/herramientas que el compañero no considera armas de combate.
+            try
+            {
+                return CompanionCompat.AttackPower(stack) > 0.5f && IsNearBreaking(stack);
+            }
+            catch { return false; }
+        }
+
+        static bool IsNearBreakingBow(ItemStack stack)
+        {
+            return CompanionGear.IsBowItem(stack?.Collectible) && IsNearBreaking(stack);
+        }
+
+        static bool IsNearBreaking(ItemStack stack)
+        {
+            if (stack?.Collectible == null) return false;
+            try
+            {
+                int maximum = stack.Collectible.GetMaxDurability(stack);
+                if (maximum <= 0) return false;
+                int remaining = Math.Max(0, stack.Collectible.GetRemainingDurability(stack));
+                if (remaining <= 0) return false; // los objetos ya rotos conservan sus avisos propios
+                int warningThreshold = Math.Max(1, (int)Math.Ceiling(maximum * 0.20d));
+                return remaining <= warningThreshold;
+            }
+            catch
+            {
+                // No declarar desgastado un objeto externo si su propio collectible no permite
+                // consultar la durabilidad con seguridad.
+                return false;
+            }
+        }
 
         void TickGallopDialogue(float deltaTime)
         {
@@ -1084,6 +1744,94 @@ namespace CompanionsMod
             string key = "companionsmod:msg-gallop-" + (1 + rand.Next(5));
             Notify(owner, Lang.GetL(owner.LanguageCode, key, CompanionDisplayName()));
             gallopDialogueTimer = 52f + (float)rand.NextDouble() * 28f;
+        }
+
+        void TickDragonRideDialogue(float deltaTime, Entity mountEntity)
+        {
+            if (!CompanionDragonRideDialogue.IsDragonologyAdult(mountEntity))
+            {
+                ResetDragonRideDialogue();
+                return;
+            }
+
+            if (!wasDragonRiding || dragonRideMountEntityId != mountEntity.EntityId)
+            {
+                wasDragonRiding = true;
+                dragonRideMountEntityId = mountEntity.EntityId;
+                dragonRideDialogueTimer = 20f + (float)rand.NextDouble() * 25f;
+                lastDragonRidePhraseIndex = -1;
+                return;
+            }
+
+            dragonRideDialogueTimer -= Math.Max(0f, deltaTime);
+            if (dragonRideDialogueTimer > 0f) return;
+
+            // Espaciado deliberadamente largo entre comentarios durante el vuelo.
+            dragonRideDialogueTimer = 35f + (float)rand.NextDouble() * 35f;
+
+            IServerPlayer owner = string.IsNullOrEmpty(OwnerUid)
+                ? null
+                : (entity.Api as ICoreServerAPI)?.World.PlayerByUid(OwnerUid) as IServerPlayer;
+            if (owner == null) return;
+
+            int index = CompanionDragonRideDialogue.ChooseIndex(rand, lastDragonRidePhraseIndex);
+            lastDragonRidePhraseIndex = index;
+            string line = CompanionDragonRideDialogue.GetLine(owner.LanguageCode, index);
+            Notify(owner, CompanionDisplayName() + ": «" + line + "»");
+            CompanionSounds.Talk(entity, "Idle");
+        }
+
+        void TickBoatRideDialogue(float deltaTime, Entity mountEntity)
+        {
+            if (!IsBoatMount(mountEntity))
+            {
+                ResetBoatRideDialogue();
+                return;
+            }
+
+            if (!wasBoatRiding || boatRideMountEntityId != mountEntity.EntityId)
+            {
+                wasBoatRiding = true;
+                boatRideMountEntityId = mountEntity.EntityId;
+                boatRideDialogueTimer = 8f + (float)rand.NextDouble() * 6f;
+                lastBoatRidePhraseIndex = -1;
+                return;
+            }
+
+            boatRideDialogueTimer -= Math.Max(0f, deltaTime);
+            if (boatRideDialogueTimer > 0f) return;
+
+            IServerPlayer owner = GetOwnerServerPlayer();
+            if (owner == null)
+            {
+                boatRideDialogueTimer = 12f;
+                return;
+            }
+
+            int index = CompanionBoatRideDialogue.ChooseIndex(rand, lastBoatRidePhraseIndex);
+            lastBoatRidePhraseIndex = index;
+            string line = CompanionBoatRideDialogue.GetLine(owner.LanguageCode, index);
+            Notify(owner, CompanionDisplayName() + ": «" + line + "»");
+            CompanionSounds.Talk(entity, "Idle");
+            LogMountDiagnostic("diálogo de barco enviado; montura=" + MountEntityLabel(mountEntity)
+                + "; frase=" + (index + 1) + "/" + CompanionBoatRideDialogue.LineCount);
+            boatRideDialogueTimer = 52f + (float)rand.NextDouble() * 28f;
+        }
+
+        void ResetBoatRideDialogue()
+        {
+            wasBoatRiding = false;
+            boatRideDialogueTimer = 0f;
+            lastBoatRidePhraseIndex = -1;
+            boatRideMountEntityId = 0L;
+        }
+
+        void ResetDragonRideDialogue()
+        {
+            wasDragonRiding = false;
+            dragonRideDialogueTimer = 0f;
+            dragonRideMountEntityId = 0L;
+            lastDragonRidePhraseIndex = -1;
         }
 
         // ---------- Servidor: temporizadores y trabajo ----------
@@ -1151,19 +1899,65 @@ namespace CompanionsMod
                 return;
             }
 
+            long nowMs = entity.World.ElapsedMilliseconds;
+            TickGearConditionNotices(nowMs);
+            TryAutoBoardOwnerMount(nowMs);
+
             // Pasajero montado: no ejecutar absolutamente ninguna rutina del trabajador.
             // La entidad permanece vinculada al asiento vanilla, que aporta su animación.
-            if ((entity as EntityAgent)?.MountedOn != null)
+            EntityAgent passengerAgent = entity as EntityAgent;
+            if (passengerAgent?.MountedOn != null)
             {
-                if (!workerPausedForMount)
+                UpdateAutoBoardedMountPassenger(passengerAgent, nowMs);
+                if (passengerAgent.MountedOn != null)
+                    TryEmergencyDismountPassenger(passengerAgent, nowMs);
+                if (passengerAgent.MountedOn != null)
                 {
-                    worker.EnterPassengerMode();
-                    workerPausedForMount = true;
+                    if (!workerPausedForMount)
+                    {
+                        worker.EnterPassengerMode();
+                        workerPausedForMount = true;
+                    }
+
+                    // EnterPassengerMode limpia las poses residuales de nado. Si el
+                    // asiento es de barco y no aporta SuggestedAnimation, iniciar la
+                    // postura registrada sitboatidle como fallback universal para ese
+                    // tipo de vehículo, sin intervenir en caballos, dragones ni asientos
+                    // de otros mods que sí especifican su propia animación.
+                    UpdateBoatPassengerAnimation(passengerAgent);
+
+                    Entity currentMount = passengerAgent.MountedOn.MountSupplier?.OnEntity;
+                    if (IsBoatMount(currentMount))
+                    {
+                        wasGalloping = false;
+                        gallopDialogueTimer = 0f;
+                        ResetDragonRideDialogue();
+                        TickBoatRideDialogue(deltaTime, currentMount);
+                    }
+                    else if (CompanionDragonRideDialogue.IsDragonologyAdult(currentMount))
+                    {
+                        wasGalloping = false;
+                        gallopDialogueTimer = 0f;
+                        ResetBoatRideDialogue();
+                        TickDragonRideDialogue(deltaTime, currentMount);
+                    }
+                    else
+                    {
+                        ResetBoatRideDialogue();
+                        ResetDragonRideDialogue();
+                        TickGallopDialogue(deltaTime);
+                    }
+                    checkTimer = 0f;
+                    return;
                 }
-                TickGallopDialogue(deltaTime);
-                checkTimer = 0f;
-                return;
             }
+            else if (GetAutoBoardedMountEntityId() > 0L)
+            {
+                ClearAutoBoardedMount();
+            }
+
+            if (passengerAgent?.MountedOn == null)
+                UpdateBoatPassengerAnimation(null);
 
             if (workerPausedForMount)
             {
@@ -1171,6 +1965,8 @@ namespace CompanionsMod
                 workerPausedForMount = false;
                 wasGalloping = false;
                 gallopDialogueTimer = 0f;
+                ResetBoatRideDialogue();
+                ResetDragonRideDialogue();
                 checkTimer = 0f;
             }
 
@@ -1404,12 +2200,25 @@ namespace CompanionsMod
                 }
 
                 case CompanionAction.SetOrder:
+                {
+                    // Guardian/Escort es una modalidad explícita de trabajo que usa
+                    // Order=Follow internamente. Si el jugador elige una orden desde el
+                    // menú normal, esa orden debe prevalecer y salir de Escolta; para
+                    // volver a Escolta debe seleccionarse de nuevo en WorkConfig.
+                    if (Role == CompanionRole.Guardian && GuardianMode == CompanionGuardianMode.Escort)
+                    {
+                        entity.WatchedAttributes.SetInt(KeyGuardianMode, (int)CompanionGuardianMode.Guard);
+                        entity.WatchedAttributes.MarkPathDirty(KeyGuardianMode);
+                        entity.WatchedAttributes.RemoveAttribute(KeyGuardianOrderBeforeEscort);
+                        entity.WatchedAttributes.MarkPathDirty(KeyGuardianOrderBeforeEscort);
+                    }
                     entity.WatchedAttributes.SetInt(KeyOrder, param);
                     entity.WatchedAttributes.MarkPathDirty(KeyOrder);
                     BumpWorkRevision();
                     Notify(player, Lang.GetL(lang, "companionsmod:msg-order-set",
                         Lang.GetL(lang, "companionsmod:order-" + ((CompanionOrder)param).ToString().ToLowerInvariant())));
                     break;
+                }
 
                 case CompanionAction.AssignStorage:
                     entity.Api.ModLoader.GetModSystem<CompanionsModSystem>().BeginAssign(player.PlayerUID, entity.EntityId, 0);
@@ -1920,6 +2729,7 @@ namespace CompanionsMod
             entity.Api.ModLoader.GetModSystem<CompanionsModSystem>().ReleaseHire(owner, entity.EntityId);
             if ((entity as EntityAgent)?.MountedOn != null)
                 (entity as EntityAgent).TryUnmount();
+            ClearAutoBoardedMount();
             if (workerPausedForMount)
             {
                 worker?.ExitPassengerMode();

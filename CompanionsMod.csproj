@@ -31,6 +31,6 @@
     <Copy SourceFiles="modinfo.json" DestinationFolder="release" />
     <Copy SourceFiles="modicon.png" DestinationFolder="release" />
     <Copy SourceFiles="$(OutDir)CompanionsMod.dll" DestinationFolder="release" />
-    <ZipDirectory SourceDirectory="release" DestinationFile="$(MSBuildProjectDirectory)\companionsmod_0.13.0-Dev1_UnifiedLandWaterAStar_Experimental.zip" Overwrite="true" />
+    <ZipDirectory SourceDirectory="release" DestinationFile="$(MSBuildProjectDirectory)\companionsmod_0.13.2-Dev5_RecoverySafetyPerformanceFix1_CompileFix1_BoatPassengerNavigationFix1_BoatPassengerDismountFix1_PhraseRestore_BoatDialogue1_GearConditionNotice1.zip" Overwrite="true" />
   </Target>
 </Project>

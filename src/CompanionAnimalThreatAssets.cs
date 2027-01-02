@@ -26,10 +26,17 @@ namespace CompanionsMod
 
         public override void AssetsFinalize(ICoreAPI api)
         {
+            if (api == null || api.World == null) return;
+
+            // Registrar la pose en las tablas de entidad del servidor y de cada cliente.
+            // Así, el servidor puede solicitarla al montar y el cliente también dispone
+            // del mismo metadato al resolver la animación replicada.
+            EnsureBoatPassengerAnimation(api);
+
             // La selección de objetivos de criaturas es lógica de servidor. Aplicar
             // los cambios aquí, antes del spawn, evita tener que reconstruir tareas
             // de animales que ya se encuentren vivas.
-            if (api == null || api.Side != EnumAppSide.Server || api.World == null) return;
+            if (api.Side != EnumAppSide.Server) return;
 
             int changedEntityTypes = 0;
             int changedTasks = 0;
@@ -92,6 +99,116 @@ namespace CompanionsMod
                     + "Tareas reactivas encontradas=" + foundTasks
                     + "; comprobar los datos de IA de las entidades de esta versión del juego.");
             }
+        }
+
+
+        static void EnsureBoatPassengerAnimation(ICoreAPI api)
+        {
+            const string animationCode = "sitboatidle";
+
+            EntityProperties playerType = api.World.GetEntityType(new AssetLocation("game:player"));
+            AnimationMetaData source = null;
+            foreach (AnimationMetaData candidate in playerType?.Client?.Animations ?? Array.Empty<AnimationMetaData>())
+            {
+                if (candidate == null
+                    || !string.Equals(candidate.Code, animationCode, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(candidate.Animation, animationCode, StringComparison.OrdinalIgnoreCase)
+                    || candidate.TriggeredBy != null)
+                    continue;
+
+                source = candidate;
+                break;
+            }
+
+            if (source == null)
+            {
+                api.Logger.Warning(
+                    "[Companions] postura de pasajero: game:player no declara la animación libre sitboatidle; "
+                    + "se registrarán dinámicamente las animaciones sugeridas por otros asientos.");
+                return;
+            }
+
+            if (EnsurePassengerAnimation(api, source, "AssetsFinalize/sitboatidle"))
+                api.Logger.Notification(
+                    "[Companions] postura de pasajero registrada: sitboatidle copiada de game:player "
+                    + "a companionsmod:helper; no se modificó helper.json.");
+        }
+
+        /// <summary>
+        /// Registra en el helper la metadata exacta que entrega IMountableSeat.SuggestedAnimation.
+        /// La llamada se realiza en el prefijo de EntityAgent.doMount para que el cliente tenga
+        /// la animación disponible antes de que el motor vanilla intente iniciarla.
+        /// </summary>
+        internal static bool EnsurePassengerAnimation(ICoreAPI api, AnimationMetaData source, string context)
+        {
+            if (api == null || api.World == null || source == null) return false;
+
+            string code = source.Code?.Trim();
+            string animation = source.Animation?.Trim();
+            if (string.IsNullOrEmpty(code) || string.IsNullOrEmpty(animation))
+            {
+                api.Logger.Warning(
+                    "[Companions] postura de pasajero: SuggestedAnimation incompleta; contexto="
+                    + (context ?? "desconocido") + "; no se registró metadata sin Code/Animation.");
+                return false;
+            }
+
+            EntityProperties helperType = api.World.GetEntityType(new AssetLocation("companionsmod:helper"));
+            var helperClient = helperType?.Client;
+            if (helperClient == null || helperClient.AnimationsByMetaCode == null
+                || helperClient.AnimationsByCrc32 == null)
+            {
+                api.Logger.Warning(
+                    "[Companions] postura de pasajero: no pude acceder al registro de animaciones del helper; "
+                    + "animación=" + code + "/" + animation + "; contexto=" + (context ?? "desconocido"));
+                return false;
+            }
+
+            AnimationMetaData existing = null;
+            foreach (KeyValuePair<string, AnimationMetaData> pair in helperClient.AnimationsByMetaCode)
+            {
+                if (string.Equals(pair.Key, code, StringComparison.OrdinalIgnoreCase))
+                {
+                    existing = pair.Value;
+                    break;
+                }
+            }
+
+            if (existing != null)
+            {
+                if (string.Equals(existing.Animation, animation, StringComparison.OrdinalIgnoreCase)) return true;
+
+                api.Logger.Warning(
+                    "[Companions] postura de pasajero: conflicto de Code; helper ya registra "
+                    + code + "/" + existing.Animation + " y el asiento solicita " + code + "/" + animation
+                    + "; se conserva la definición existente. contexto=" + (context ?? "desconocido"));
+                return false;
+            }
+
+            AnimationMetaData copy = source.Clone();
+            copy.ClientSide = false;
+            uint animationCrc = copy.CodeCrc32 != 0u
+                ? copy.CodeCrc32
+                : AnimationMetaData.GetCrc32(copy.Code);
+
+            AnimationMetaData crcCollision;
+            if (helperClient.AnimationsByCrc32.TryGetValue(animationCrc, out crcCollision)
+                && crcCollision != null
+                && !string.Equals(crcCollision.Code, copy.Code, StringComparison.OrdinalIgnoreCase))
+            {
+                api.Logger.Warning(
+                    "[Companions] postura de pasajero: colisión CodeCrc32 para " + code
+                    + "; no se modificó el registro del helper. contexto=" + (context ?? "desconocido"));
+                return false;
+            }
+
+            var animations = new List<AnimationMetaData>(
+                helperClient.Animations ?? Array.Empty<AnimationMetaData>());
+            animations.Add(copy);
+            helperClient.AnimationsByMetaCode[copy.Code] = copy;
+            helperClient.AnimationsByCrc32[animationCrc] = copy;
+            helperClient.Animations = animations.ToArray();
+            return true;
         }
 
         static bool AddHelperIfTargetsPlayer(JObject task)

@@ -77,6 +77,13 @@
         "eldritchmonsters:monster*",
         "eldritchmonsters:stalkerundergroundwidowalpha-*"
       ]
+    },
+    {
+      "_mod": "Dragonology 2.5.0 (dominio dragonology): adultos salvajes (Wyverns y European); no incluye bebés ni monturas domesticadas.",
+      "match": [
+        "dragonology:*adult*-wild"
+      ],
+      "exclude": []
     }
   ],
   "neverHostile": [

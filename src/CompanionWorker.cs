@@ -19,12 +19,13 @@ namespace CompanionsMod
     /// </summary>
     public partial class CompanionWorker
     {
+        const string StorageOverflowPendingAttribute = "companion:storageOverflowPending";
         const int MaxTreeBlocks = 150;
         const int TreeSearchColumnsPerTick = 28;
         const int TreeSearchCandidateChecksPerTick = 256;
         const float BowDrawDuration = 1.0f;       // Duración de tensado solicitada: 1 segundo.
         const float BowReleaseCooldown = 0.55f;  // Deja terminar bowhit antes del siguiente tensado.
-        const float HealthRetreatStart = 0.45f;
+        internal const float HealthRetreatStart = 0.45f;
         const float HealthRetreatResume = 0.80f;
         // La comida y la medicina ordinarias solo se activan por debajo del 70 %.
         // HealthRetreat conserva su propia ventana de recuperación hasta el 80 %.
@@ -140,6 +141,7 @@ namespace CompanionsMod
 
         // ---- temporizadores ----
         float scanTimer, actionCd, idleCd, healCd, blockedUntil, logTimer, fleeTimer, roamCd, jumpTimer;
+        float healingExceptionRetryTimer;
         float attackLogCd, dangerLogCd, perishScan;
         float helpRequestCooldown;
         long fleeThreatEntityId;
@@ -416,11 +418,11 @@ namespace CompanionsMod
             EntityAgent agent = entity as EntityAgent;
             agent?.Controls.StopAllMovement();
             agent?.ServerControls.StopAllMovement();
-            ResetLocomotionAfterKnockout();
+            ResetLocomotionAnimations();
             Log("KO: trabajador detenido; navegación, combate y tarea activa suspendidos hasta el rescate");
         }
 
-        void ResetLocomotionAfterKnockout()
+        void ResetLocomotionAnimations()
         {
             if (!string.IsNullOrEmpty(locoAnim)) entity.AnimManager?.StopAnimation(locoAnim);
             entity.AnimManager?.StopAnimation("walk");
@@ -433,6 +435,7 @@ namespace CompanionsMod
             locoPrev = new Vec3d(entity.Pos.X, entity.Pos.Y, entity.Pos.Z);
             climbingAnim = false;
             swimAnimOn = false;
+            swimming = false;
         }
 
         /// <summary>
@@ -460,6 +463,12 @@ namespace CompanionsMod
             bedStand = null;
             bedPreparedPath = null;
             bedRetryTimer = 0f;
+
+            // El pasajero puede llegar nadando al barco. El trabajador deja de recibir
+            // ticks al quedar montado, por lo que no tendrá oportunidad de ejecutar
+            // EndSwim() después del embarque. Limpiar aquí las poses locomotoras evita
+            // que swim/swimidle permanezcan superpuestas a la postura del asiento.
+            ResetLocomotionAnimations();
 
             ResetAll();
             EntityAgent agent = entity as EntityAgent;
@@ -500,7 +509,7 @@ namespace CompanionsMod
             foreach (string animation in knockoutAnimations)
                 entity.AnimManager?.StopAnimation(animation);
 
-            ResetLocomotionAfterKnockout();
+            ResetLocomotionAnimations();
             knockoutPaused = false;
             hpTracked = -1f;
             lastHours = -1;
@@ -527,17 +536,52 @@ namespace CompanionsMod
         }
 
         // Devuelve true solo cuando el mensaje se entregó realmente al jugador.
-        // Los avisos críticos de fin/espera de corte de hierba usan este resultado para
-        // no marcarse como enviados si el dueño está desconectado o hay cooldown.
+        // Esta ruta es para avisos funcionales/de estado: nunca se filtran por azar.
+        // Los enfriamientos siguen evitando repetir el mismo aviso continuamente.
         bool TrySay(string key, float cooldown, params object[] extra)
+        {
+            return TrySayCore(key, cooldown, extra);
+        }
+
+        // Alias de entrega garantizada para avisos urgentes (tormentas y auxilio).
+        bool TrySayCritical(string key, float cooldown, params object[] extra)
+        {
+            return TrySayCore(key, cooldown, extra);
+        }
+
+        // Exception notices are intentionally separate from ordinary dialogue keys:
+        // this source package leaves the owner's language JSON files untouched.
+        void NotifyTaskRecoveryError(bool skippedTask)
+        {
+            if (taskErrorNoticeCooldown > 0f || comp?.IsHired != true
+                || string.IsNullOrEmpty(comp.OwnerUid)
+                || !(sapi?.World?.PlayerByUid(comp.OwnerUid) is IServerPlayer owner)) return;
+
+            // Set the cooldown before host messaging/sound calls: either may throw in
+            // a modded environment, but must not cause repeated notices every tick.
+            taskErrorNoticeCooldown = 180f;
+            string language = owner.LanguageCode ?? string.Empty;
+            bool spanish = language.StartsWith("es", StringComparison.OrdinalIgnoreCase);
+            string message = skippedTask
+                ? (spanish
+                    ? MyName() + ": Una tarea ha fallado. La omitiré temporalmente e intentaré continuar con otra actividad."
+                    : MyName() + ": A task failed. I will skip it temporarily and try to continue with another activity.")
+                : (spanish
+                    ? MyName() + ": He detectado un problema temporal. No reiniciaré mi IA; intentaré recuperarme y continuar."
+                    : MyName() + ": I detected a temporary problem. I will not reset my AI; I will try to recover and continue.");
+            owner.SendMessage(GlobalConstants.GeneralChatGroup, message, EnumChatType.Notification);
+            CompanionSounds.Talk(entity, "IdleShort");
+        }
+
+        bool TrySayCore(string key, float cooldown, object[] extra)
         {
             if (notifyCd.TryGetValue(key, out float cd) && cd > 0) return false;
             if (comp == null || string.IsNullOrEmpty(comp.OwnerUid)
                 || !(sapi?.World?.PlayerByUid(comp.OwnerUid) is IServerPlayer owner)) return false;
 
-            var args = new object[1 + extra.Length];
+            var args = new object[1 + (extra?.Length ?? 0)];
             args[0] = MyName();
-            extra.CopyTo(args, 1);
+            if (extra != null) extra.CopyTo(args, 1);
             owner.SendMessage(GlobalConstants.GeneralChatGroup,
                 Lang.GetL(owner.LanguageCode, "companionsmod:" + key, args), EnumChatType.Notification);
             CompanionSounds.Talk(entity, "IdleShort");
@@ -620,6 +664,7 @@ namespace CompanionsMod
             combatPathScanCd = Math.Max(0f, combatPathScanCd - dt);
             combatSleepHoldTimer = Math.Max(0f, combatSleepHoldTimer - dt);
             healCd -= dt; blockedUntil -= dt; roamCd -= dt; depositBlockedUntil -= dt; perishScan -= dt;
+            healingExceptionRetryTimer = Math.Max(0f, healingExceptionRetryTimer - dt);
             bedRetryTimer = Math.Max(0, bedRetryTimer - dt);
             healthRetreatRetry = Math.Max(0, healthRetreatRetry - dt);
             foliageClearCd = Math.Max(0, foliageClearCd - dt);
@@ -745,10 +790,29 @@ namespace CompanionsMod
 
             // Después de una huida normal, volver primero al punto donde se interrumpió
             // Corte de hierba. No iniciar una búsqueda nueva desde el lugar al que escapó.
-            if (role == CompanionRole.Harvester && order == CompanionOrder.Work
-                && TickGrassWorkReturnAfterFlee())
+            if (role == CompanionRole.Harvester && order == CompanionOrder.Work)
             {
-                return;
+                try
+                {
+                    if (TickGrassWorkReturnAfterFlee()) return;
+                }
+                catch (Exception ex)
+                {
+                    // GrassWorkReturn runs before the general coordinated-work dispatcher.
+                    // Attribute its exception explicitly so only HarvesterWork is skipped.
+                    TaskCoordinatorHandleException("GrassWorkReturn", ex);
+                    try
+                    {
+                        StopNav();
+                        HoldPosition();
+                    }
+                    catch (Exception recoveryEx)
+                    {
+                        Log("TASK-DIAG RECOVERY-FAIL: no pude detener la navegación tras el fallo de GrassWorkReturn: "
+                            + recoveryEx.Message);
+                    }
+                    return;
+                }
             }
 
             // Conversación ambiental solo fuera de combate/peligro.
@@ -819,11 +883,8 @@ namespace CompanionsMod
                 HoldPosition();
                 return;
             }
-            if (order == CompanionOrder.Follow)
+            if (order == CompanionOrder.Follow && !escortMode)
             {
-                // Un cadáver ya seleccionado conserva su continuidad antes de reclamar
-                // el seguimiento; de lo contrario FollowOwner lo suspendería cada Tick.
-                if (job == Job.Skin && TryRunCoordinatedSkin("orden Seguir", true)) return;
                 if (!TaskCoordinatorTryClaim(AutonomyIntent.FollowOwner, "orden explícita de seguir al dueño")) return;
                 RecordAutonomyIntent(AutonomyIntent.FollowOwner);
                 if (sleeping) WakeUp();
@@ -838,8 +899,8 @@ namespace CompanionsMod
                 }
                 guardPostCombatPause = 0; // nunca retrasar el regreso al dueño por la pausa de patrulla
                 guardReturning = false;
-                // Un cadáver nuevo y cercano puede suspender el seguimiento de forma puntual.
-                if (TryRunCoordinatedSkin("orden Seguir", true)) return;
+                // Follow normal no recoge cadáveres ni ejecuta tareas de trabajo.
+                // La defensa reactiva y la curación ya se evaluaron en HiredCritical.
                 DoFollow();
                 return;
             }
@@ -866,7 +927,7 @@ namespace CompanionsMod
                 guardPostCombatPause = 0;
                 guardReturning = false;
                 if (TryRunCoordinatedSkin("modo Escolta", true)) return;
-                DoFollow();
+                DoFollow(escortMode: true);
                 return;
             }
 
@@ -882,8 +943,16 @@ namespace CompanionsMod
             catch (Exception ex)
             {
                 TaskCoordinatorHandleException("TickCoordinatedWork", ex);
-                StopNav();
-                HoldPosition();
+                try
+                {
+                    StopNav();
+                    HoldPosition();
+                }
+                catch (Exception recoveryEx)
+                {
+                    Log("TASK-DIAG RECOVERY-FAIL: no pude detener la navegación tras el fallo laboral: "
+                        + recoveryEx.Message);
+                }
             }
             return;
         }
@@ -924,6 +993,7 @@ namespace CompanionsMod
                 + "; depositing=" + depositing + "/" + depPhase
                 + "; depTimer=" + depTimer.ToString("0.0")
                 + "; depositBlocked=" + depositBlockedUntil.ToString("0.0")
+                + "; storageOverflowPending=" + HasStorageOverflowPending()
                 + "; completionPending=" + plantWorkCompletionDepositPending
                 + "; completionKind=" + (plantWorkCompletionKind == PlantWorkKind.None ? "-" : plantWorkCompletionKind.ToString())
                 + "; completionPartial=" + plantWorkCompletionWasPartial
@@ -1308,6 +1378,8 @@ namespace CompanionsMod
             guardThreatRetreatUnavailableUntilMs = 0L;
             guardVisitTimer = -1f;
             ResetJob();
+            // TaskCoordinatorResetForSession cierra centralmente cualquier interacción
+            // física de depósito y conserva la carga/overflow pendiente.
             TaskCoordinatorResetForSession("nueva sesión de rol/orden");
             Log(preserveGuardExploration
                 ? "retoma el trabajo como Guardian; conservo la memoria de exploración y regreso al último punto seguro"
@@ -1380,10 +1452,21 @@ namespace CompanionsMod
                 Log("detecta a " + sp.PlayerName + "; se acerca a saludar");
             }
 
-            if (sp?.Entity == null || modSys.PlayerAtCompanionLimit(greetUid)) { greetUid = null; return false; }
+            if (sp?.Entity == null || modSys.PlayerAtCompanionLimit(greetUid))
+            {
+                greetUid = null;
+                greetLines = null;
+                return false;
+            }
 
             double d = entity.Pos.XYZ.DistanceTo(sp.Entity.Pos.XYZ);
-            if (d > 40) { greetUid = null; StopNav(); return false; } // el jugador se fue lejos
+            if (d > 40)
+            {
+                greetUid = null;
+                greetLines = null;
+                StopNav();
+                return false;
+            } // el jugador se fue lejos
 
             if (d > 4.5)
             {
@@ -1404,7 +1487,7 @@ namespace CompanionsMod
                 sp.SendMessage(GlobalConstants.GeneralChatGroup, MyName() + ": «" + line + "»", EnumChatType.OthersMessage);
                 CompanionSounds.Talk(entity, greetStep == 0 ? "Meet" : "Idle");
                 greetStep++;
-                greetTimer = Math.Min(6.5f, 2.2f + line.Length * 0.035f); // da tiempo a leer
+                greetTimer = Math.Min(6.5f, 2.2f + line.Length * 0.035f); // da tiempo a leer cada línea
             }
             else
             {
@@ -1550,7 +1633,7 @@ namespace CompanionsMod
             }
         }
 
-        void DoFollow()
+        void DoFollow(bool escortMode = false)
         {
             CancelBowDraw();
             // Si Guardia cambia a la orden general Seguirme mientras estaba combatiendo,
@@ -1577,13 +1660,14 @@ namespace CompanionsMod
             Vec3d followTarget = ResolveFollowGroundTarget(owner);
             if (followTarget == null) { HoldPosition(); return; }
             double d = entity.Pos.XYZ.DistanceTo(followTarget);
-            if (d > 2.15)
+            double followStartDistance = escortMode ? 2.15d : 2.25d;
+            float followStopDistance = escortMode ? 1.85f : 2.0f;
+            if (d > followStartDistance)
             {
                 float sp = ownerDistance > 12 ? RunSpeed : FollowSpeed;
-                // Seguir una superficie apoyada, no la coordenada aérea del dueño.
-                // Un margen menor obliga a cruzar una abertura cuando los dos están
-                // cerca pero separados por el hueco; el retarget sigue siendo estable.
-                GoTo(followTarget, sp, 1.85f, ownerDistance > 12 ? 2.5 : 1.5);
+                // Follow normal conserva una separación mínima de 2 bloques. Escolta
+                // mantiene su margen histórico; ambos usan el mismo destino apoyado.
+                GoTo(followTarget, sp, followStopDistance, ownerDistance > 12 ? 2.5 : 1.5);
             }
             else StopNav();
         }
@@ -1594,33 +1678,46 @@ namespace CompanionsMod
         /// <summary>true si debe seguir con lo suyo; false si ya se ocupó de la mochila (llevarla al cofre o esperar).</summary>
         bool BagOk()
         {
-            bool bagThresholdReached = FreeStorageSlots() <= 2d;
+            bool storageOverflowPending = HasStorageOverflowPending();
+            bool bagThresholdReached = FreeStorageSlots() <= 2d || storageOverflowPending;
 
             // No se descubren cofres cercanos automáticamente: el destino solo puede
-            // ser el que el jugador asignó a este compañero.
+            // ser el que el jugador asignó a este compañero. Un desbordamiento real
+            // también detiene la producción aunque queden equivalentes de ranura libres.
             if (bagThresholdReached && HasLoot() && comp.StoragePos == null)
                 Say("msg-storage-assign-required", 120);
 
             if (depositing || bagThresholdReached)
             {
+                // El Cosechador puede entregar al dueño si no hay cofre asignado. Si el
+                // jugador ya asignó uno y una pila concreta no cupo, se respeta ese cofre.
                 if (!depositing && comp.Role == CompanionRole.Harvester && HasLoot()
+                    && (!storageOverflowPending || comp.StoragePos == null)
                     && ownerDeliveryRetryTimer <= 0f && PlayerNearSurface(out _))
                 {
                     deliveringToOwner = true;
-                    TaskCoordinatorLogRequest(AutonomyIntent.Deposit, "mochila cerca del límite; entrega al propietario solicitada por BagOk");
+                    TaskCoordinatorLogRequest(AutonomyIntent.Deposit,
+                        storageOverflowPending
+                            ? "desbordamiento real sin cofre asignado; entrega al propietario solicitada por BagOk"
+                            : "mochila cerca del límite; entrega al propietario solicitada por BagOk");
                     return false;
                 }
                 if (CanDeposit() && HasLoot())
                 {
                     depositing = true;
-                    TaskCoordinatorLogRequest(AutonomyIntent.Deposit, "BagOk detectó capacidad insuficiente");
+                    TaskCoordinatorLogRequest(AutonomyIntent.Deposit,
+                        storageOverflowPending ? "BagOk detectó desbordamiento real" : "BagOk detectó capacidad insuficiente");
                     return false;
                 }
 
                 depositing = false;
-                if (FreeStorageSlots() <= 0d)
+                if (storageOverflowPending || FreeStorageSlots() <= 0d)
                 {
-                    Say(comp.StoragePos == null ? "msg-storage-assign-required" : "msg-storage-full", 120);
+                    if (storageOverflowPending && comp.StoragePos != null)
+                        LogCd("storage-overflow-waiting", 15f,
+                            "detengo la producción mientras el cofre asignado espera su siguiente reintento");
+                    else
+                        Say(comp.StoragePos == null ? "msg-storage-assign-required" : "msg-storage-full", 120);
                     Hold();
                     return false;
                 }
@@ -1653,6 +1750,16 @@ namespace CompanionsMod
         void DoDeliver(IServerPlayer pl)
         {
             if (!TaskCoordinatorRequireOwner(AutonomyIntent.Deposit, "DoDeliver")) return;
+            if (!HasLoot())
+            {
+                deliveringToOwner = false;
+                depositing = false;
+                ownerDeliveryRetryTimer = 0f;
+                ownerDeliveryRouteWait = 0f;
+                deliverTimer = 0f;
+                SetStorageOverflowPending(false);
+                return;
+            }
             if (pl?.Entity == null)
             {
                 SwitchOwnerDeliveryToChest("el propietario dejó de estar disponible");
@@ -1711,7 +1818,14 @@ namespace CompanionsMod
                     depositing = false;
                     PlayOnce("placeblock", 0.5f);
                     Say("msg-delivered", 60);
-                    if (FreeStorageSlots() > 2d)
+                    if (!HasLoot())
+                    {
+                        deliveringToOwner = false;
+                        ownerDeliveryRetryTimer = 0f;
+                        ownerDeliveryRouteWait = 0f;
+                        SetStorageOverflowPending(false);
+                    }
+                    else if (FreeStorageSlots() > 2d)
                     {
                         deliveringToOwner = false;
                         ownerDeliveryRetryTimer = 0f;
@@ -1729,6 +1843,7 @@ namespace CompanionsMod
             deliveringToOwner = false;
             ownerDeliveryRetryTimer = 0f;
             ownerDeliveryRouteWait = 0f;
+            SetStorageOverflowPending(false);
         }
 
         /// <summary>
@@ -1748,6 +1863,7 @@ namespace CompanionsMod
             if (!HasLoot())
             {
                 depositing = false;
+                SetStorageOverflowPending(false);
                 return;
             }
 
@@ -2047,11 +2163,14 @@ namespace CompanionsMod
         /// <summary>Recoge los objetos sueltos cerca del árbol caído (lo que no cabe se queda en el suelo).</summary>
         void CollectNearbyItems()
         {
-            if (collectCenter == null) return;
+            if (collectCenter == null || HasStorageOverflowPending()) return;
             Entity[] found = sapi.World.GetEntitiesAround(collectCenter, 14f, 14f, e => e is EntityItem && e.Alive);
             if (found == null || found.Length == 0) return;
             foreach (Entity e in found)
             {
+                // Si una de las pilas acaba de desbordarse, no seguir llenando la
+                // mochila durante la misma pasada. El objeto restante sigue en el suelo.
+                if (HasStorageOverflowPending()) break;
                 var ei = (EntityItem)e;
                 ItemStack st = ei.Itemstack;
                 if (st == null) { e.Die(EnumDespawnReason.PickedUp); continue; }
@@ -2846,6 +2965,13 @@ namespace CompanionsMod
                 && comp.Order != CompanionOrder.Pause;
         }
 
+        bool IsFollowOwnerProfile()
+        {
+            return comp?.IsHired == true
+                && comp.Order == CompanionOrder.Follow
+                && !IsEscortCombatProfile();
+        }
+
         bool IsWorkCloseDefenseProfile()
         {
             return comp?.IsHired == true
@@ -3298,9 +3424,8 @@ namespace CompanionsMod
         }
 
         /// <summary>
-        /// Follow mantiene sus límites originales. Guardia puede iniciar una excursión
-        /// desde dentro de su puesto hacia cualquier cadáver a 20 bloques; mientras la
-        /// excursión esté activa, el mismo cadáver conserva el permiso aunque el NPC salga.
+        /// Follow normal no recolecta cadáveres. Guardian/Escort conserva la política
+        /// heredada de desollado cercano; Guardia puede iniciar excursiones desde su puesto.
         /// </summary>
         bool CanSkinInCurrentMode(Entity corpse)
         {
@@ -3308,16 +3433,16 @@ namespace CompanionsMod
             bool sameSuspendedTarget = (skinSuspendedByPriority || skinPriorityTaskResumed
                 || skinSuspendedForStorage) && job == Job.Skin && skinTarget == corpse;
 
+            if (IsFollowOwnerProfile()) return false;
+
             if (comp.Order == CompanionOrder.Follow)
             {
                 Entity owner = (sapi.World.PlayerByUid(comp.OwnerUid) as IServerPlayer)?.Entity;
                 if (owner == null) return false;
 
-                // En Follow, una selección nueva debe estar realmente cerca del NPC
-                // y del dueño. Si ya había un cadáver seleccionado y una prioridad
-                // superior lo suspendió, permitimos volver a ese mismo objetivo siempre
-                // que siga dentro de la burbuja del dueño; no se pierde por la distancia
-                // temporal que produjo una huida/retirada médica.
+                // Este camino solo lo conserva Guardian/Escort: el Follow normal ya salió
+                // arriba. La modalidad de escolta puede retomar el mismo cadáver cercano;
+                // no se amplía el permiso a una búsqueda de recolección general.
                 if (sameSuspendedTarget)
                     return owner.Pos.XYZ.DistanceTo(corpse.Pos.XYZ) <= 12.0;
                 return entity.Pos.XYZ.DistanceTo(owner.Pos.XYZ) <= 10.0
@@ -3441,6 +3566,9 @@ namespace CompanionsMod
         bool TrySkin(Entity prevalidatedCorpse = null, Vec3d prevalidatedStand = null,
             List<PathStep> prevalidatedPath = null)
         {
+            // Rechazar antes de reclamar CorpseSalvage: una llamada directa que
+            // encuentre overflow no debe crear un propietario sin acción ejecutable.
+            if (HasStorageOverflowPending()) return false;
             if (!TaskCoordinatorRequireOwner(AutonomyIntent.CorpseSalvage, "TrySkin")) return false;
             if (job != Job.None && job != Job.Skin) return false;
             ItemSlot knife = FindToolSlot(EnumTool.Knife);
@@ -3976,15 +4104,32 @@ namespace CompanionsMod
 
         bool TryFight(bool stormDefense = false, bool damageResponse = false, Entity preferredThreat = null)
         {
+            // Protección adicional contra llamadas futuras desde otro motor: mientras
+            // StormSafety no confirme la llegada física al dueño o al refugio, Combat
+            // no puede validar objetivos, reclamar navegación ni ejecutar ataques.
+            if (temporalStormSafetyActive && !temporalStormFallbackDefenseActive
+                && (!stormDefense || (!temporalStormOwnerDefenseJoined
+                    && !temporalStormHomeDefenseActive)))
+            {
+                SuspendStormCombatForTravel("StormSafety aún no confirmó la llegada al destino seguro; ignoro combate hasta entonces");
+                return false;
+            }
             if (sleeping && !stormDefense) return false;
-            Entity ownerDefenseThreat = comp?.GetOwnerDefenseThreat();
+            bool escort = !stormDefense && IsEscortCombatProfile();
+            bool followOrderMode = !stormDefense && IsFollowOwnerProfile();
+            Entity ownerEnt = (escort || stormDefense || followOrderMode)
+                ? (sapi?.World?.PlayerByUid(comp.OwnerUid) as IServerPlayer)?.Entity
+                : null;
+            Entity ownerDefenseThreat = followOrderMode
+                ? comp?.GetOwnerDefenseThreat(ownerEnt, FollowDefenseRadius)
+                : comp?.GetOwnerDefenseThreat();
             bool ownerDefenseMode = ownerDefenseThreat != null && IsHostile(ownerDefenseThreat);
             combatTargetValidationPending = false;
             combatNavigationLocalContextKnown = false;
             combatNavigationLocalCenter = null;
             combatNavigationLocalRadius = 0d;
-            // El llamador decide si "Seguirme" es solo seguimiento (Guardia), si
-            // debe proteger en Escolta o si la tormenta exige defensa cercana universal.
+            // El llamador decide si Follow debe permanecer en seguimiento y defensa reactiva,
+            // si Guardian/Escort debe proteger proactivamente o si la tormenta exige defensa universal.
             bool recollectionDefense = IsWorkCloseDefenseProfile();
             bool closeDefense = recollectionDefense || stormDefense;
             // La defensa cercana del trabajo conserva el punto de trabajo desde el
@@ -4011,7 +4156,6 @@ namespace CompanionsMod
                 // dentro de la burbuja de defensa y permite que la ruta de retirada avance.
                 return false;
             }
-            bool escort = !stormDefense && IsEscortCombatProfile();
             // La caché negativa debe usar el mismo contexto espacial que la búsqueda
             // que seleccionó el objetivo. Solo la defensa normal del puesto está limitada
             // al centro/radio de patrulla; daño, tormenta, Escolta, recolección y excursión
@@ -4022,60 +4166,70 @@ namespace CompanionsMod
                 && IsGuardWorkProfile() ? PatrolCenter() : null;
             combatNavigationGuardContextKnown = true;
             combatNavigationGuardCenter = combatSearchGuardCenter?.Copy();
-            Entity ownerEnt = (escort || stormDefense)
-                ? (sapi.World.PlayerByUid(comp.OwnerUid) as IServerPlayer)?.Entity
-                : null;
-            bool stormOwnerJoined = stormDefense && ownerEnt != null
-                && ownerEnt.Pos.Dimension == entity.Pos.Dimension
-                && entity.Pos.XYZ.DistanceTo(ownerEnt.Pos.XYZ) <= 3.5d;
             bool stormOwnerAvailable = stormDefense && ownerEnt != null
                 && ownerEnt.Pos.Dimension == entity.Pos.Dimension;
-            // Antes de llegar al dueño no se abre un combate independiente: StormSafety
-            // conserva el control para reunirse con él. Una vez dentro, los ataques y toda
-            // ruta A* quedan limitados al entorno compartido del propietario.
+            // La distancia al jugador por sí sola no basta: StormSafety debe haber
+            // confirmado el nodo de suelo y su tolerancia de llegada antes de habilitar
+            // la defensa. Así no se pelea durante un tramo final todavía incompleto.
+            bool stormOwnerJoined = stormOwnerAvailable
+                && temporalStormOwnerDefenseJoined;
+            bool stormHomeJoined = stormDefense && temporalStormHomeDefenseActive
+                && temporalStormDefenseAnchor != null;
+            bool stormDefenseJoined = stormOwnerJoined || stormHomeJoined;
+            // La defensa puede anclarse al suelo alcanzado junto al dueño o al stand
+            // del hogar. No usar la coordenada aérea del jugador después de que el
+            // protocolo de reunión ya resolvió una superficie transitable.
             Vec3d stormCombatAnchor = !stormDefense ? null
+                : stormDefenseJoined && temporalStormDefenseAnchor != null
+                    ? temporalStormDefenseAnchor.Clone()
                 : stormOwnerAvailable ? ownerEnt.Pos.XYZ : entity.Pos.XYZ;
             double stormCombatAnchorRadius = !stormDefense ? 0d
-                : stormOwnerJoined ? 5.0d : 3.5d;
+                : stormDefenseJoined ? 5.0d : 3.5d;
             Vec3d combatLocalAnchor = stormDefense ? stormCombatAnchor
+                : followOrderMode && ownerEnt != null
+                    && ownerEnt.Pos.Dimension == entity.Pos.Dimension ? ownerEnt.Pos.XYZ
                 : ownerDefenseMode ? null
                 : escort && ownerEnt != null && ownerEnt.Pos.Dimension == entity.Pos.Dimension
                     && entity.Pos.XYZ.DistanceTo(ownerEnt.Pos.XYZ) <= 30d
                         ? ownerEnt.Pos.XYZ
                 : recollectionDefense ? combatSessionDefenseAnchor : null;
+            // La detección Follow se limita a 8 bloques; el filtro A* añade 2.5 bloques
+            // para acomodar la separación real del NPC (2 bloques) respecto del dueño.
             double combatLocalAnchorRadius = stormDefense ? stormCombatAnchorRadius
+                : followOrderMode && combatLocalAnchor != null ? FollowDefenseRadius + 2.5d
                 : ownerDefenseMode ? 0d
                 : escort && combatLocalAnchor != null ? 14d
                 : recollectionDefense && combatLocalAnchor != null ? 6d : 0d;
             // La posición del dueño puede cambiar mientras se ejecuta una ruta A* ya
             // preparada. Revalidar cada waypoint restante contra el ancla actual para
             // que el NPC no salga de su perímetro defensivo por seguir una ruta antigua.
-            if (stormDefense && stormOwnerJoined && navigating && path != null
-                && ownerEnt != null && pathIdx >= 0 && pathIdx < path.Count)
+            if (stormDefense && stormDefenseJoined && stormCombatAnchor != null
+                && navigating && path != null && pathIdx >= 0 && pathIdx < path.Count)
             {
-                bool routeLeavesOwnerBubble = false;
+                bool routeLeavesDefenseBubble = false;
                 for (int i = pathIdx; i < path.Count; i++)
                 {
                     if (path[i].Target != null
-                        && path[i].Target.DistanceTo(ownerEnt.Pos.XYZ) > 5.05d)
+                        && path[i].Target.DistanceTo(stormCombatAnchor) > 5.05d)
                     {
-                        routeLeavesOwnerBubble = true;
+                        routeLeavesDefenseBubble = true;
                         break;
                     }
                 }
-                if (routeLeavesOwnerBubble)
+                if (routeLeavesDefenseBubble)
                 {
                     CancelBowDraw();
                     CancelStoneCharge();
                     StopNav();
                     bowFiringStand = null;
                     bowFiringTargetEntityId = 0L;
-                    LogCd("storm-combat-route-owner-moved", 4f,
-                        "el dueño se movió; invalido el tramo A* que saldría de la burbuja defensiva y recalculo desde su posición actual");
+                    LogCd("storm-combat-route-anchor-moved", 4f,
+                        "cambió el ancla defensiva; invalido el tramo A* que saldría de su burbuja y recalculo en el entorno seguro");
                 }
             }
             if (stormDefense && bowFiringStand != null
-                && (!stormOwnerJoined || bowFiringStand.DistanceTo(ownerEnt.Pos.XYZ) > 5.25d))
+                && (!stormDefenseJoined || stormCombatAnchor == null
+                    || bowFiringStand.DistanceTo(stormCombatAnchor) > 5.25d))
             {
                 CancelBowDraw();
                 CancelStoneCharge();
@@ -4091,22 +4245,24 @@ namespace CompanionsMod
             {
                 if (stormDefense)
                 {
-                    // Durante el regreso no perseguir ni sostener un duelo lejos del dueño.
-                    // La respuesta de daño se convierte en defensa conjunta al llegar;
-                    // después detecta a 14 bloques para aprovechar el arco, pero toda
-                    // aproximación/posición de tiro sigue anclada al radio de 5 bloques.
-                    if (stormOwnerJoined)
-                        foe = FindNearestCombatTarget(ownerEnt.Pos.XYZ, 14f, 6f, 0f, null,
+                    // Durante el regreso no perseguir ni sostener un duelo lejos del
+                    // destino. Tras la llegada, detectar desde el ancla permite elegir
+                    // amenazas cercanas; la aproximación melee sigue limitada a 5 bloques.
+                    if (stormDefenseJoined && stormCombatAnchor != null)
+                        foe = FindNearestCombatTarget(stormCombatAnchor, 14f, 6f, 0f, null,
                             out approachStand, out approachPath, combatLocalAnchor, combatLocalAnchorRadius,
                             forcedPreferredTarget: ownerDefenseMode ? ownerDefenseThreat : null);
                 }
                 else if (ownerDefenseMode)
                 {
                     // Centrar la búsqueda en el agresor del dueño permite que el compañero
-                    // lo encuentre aunque esté en el borde de su radio de asistencia. El
-                    // límite se mantiene acotado a 28 bloques, sin ampliar el A* general.
+                    // lo encuentre aunque esté en el borde de su radio de asistencia. Follow
+                    // limita detección y aproximación a la burbuja local de 8 bloques;
+                    // Guardian/Escort y los demás perfiles conservan el alcance histórico.
                     double separation = entity.Pos.XYZ.DistanceTo(ownerDefenseThreat.Pos.XYZ);
-                    float pursuitDistance = (float)Math.Min(28d, Math.Max(3d, separation + 1.5d));
+                    float pursuitDistance = (float)Math.Min(
+                        followOrderMode ? FollowDefenseRadius + 2.5d : 28d,
+                        Math.Max(3d, separation + 1.5d));
                     foe = FindNearestCombatTarget(ownerDefenseThreat.Pos.XYZ, 4f, 4f,
                         pursuitDistance, null, out approachStand, out approachPath,
                         combatLocalAnchor, combatLocalAnchorRadius,
@@ -4114,25 +4270,24 @@ namespace CompanionsMod
                 }
                 else
                 {
+                    double damageDefenseRadius = followOrderMode
+                        ? FollowDefenseRadius : CombatDamageResponseRadius;
                     foe = FindNearestCombatTarget(entity.Pos.XYZ,
-                        (float)CombatDamageResponseRadius, (float)CombatDamageResponseRadius,
-                        (float)CombatDamageResponseRadius, null,
+                        (float)damageDefenseRadius, (float)damageDefenseRadius,
+                        (float)damageDefenseRadius, null,
                         out approachStand, out approachPath, combatLocalAnchor, combatLocalAnchorRadius);
                 }
             }
             else if (stormDefense)
             {
-                // Durante la tormenta primero debe reunirse físicamente con el dueño.
-                // No seleccionamos enemigos por iniciativa mientras el acompañante
-                // sigue lejos: perseguirlos desviaría su regreso. Un atacante que ya
-                // hizo daño sí puede interrumpir mediante la rama damageResponse.
-                // Al llegar, la burbuja local cubre el entorno inmediato de ambos.
-                if (stormOwnerJoined)
+                // Durante la tormenta primero debe llegar al dueño o al refugio
+                // alternativo. El guard de entrada y StormSafety impiden incluso una
+                // respuesta por daño durante el trayecto; al llegar solo cubre el ancla.
+                if (stormDefenseJoined && stormCombatAnchor != null)
                 {
-                    // Detecta hostiles a distancia suficiente para usar el arco; el motor
-                    // compartido limita la aproximación y los puntos de tiro a 5 bloques
-                    // del dueño, por lo que no abandona la posición defensiva.
-                    foe = FindNearestCombatTarget(ownerEnt.Pos.XYZ, 14f, 6f, 0f, null,
+                    // Detecta hostiles alrededor del dueño reunido o del hogar alcanzado.
+                    // El kit normal puede elegir arco/piedras/melee; stands y rutas quedan dentro de la burbuja del ancla.
+                    foe = FindNearestCombatTarget(stormCombatAnchor, 14f, 6f, 0f, null,
                         out approachStand, out approachPath, combatLocalAnchor, combatLocalAnchorRadius);
                 }
             }
@@ -4185,11 +4340,19 @@ namespace CompanionsMod
             // del radar móvil del Guardia.
             if (escort) UpdateEscortThreatCache(ownerEnt);
 
-            if (!HasUsableCombatKit())
+            // La defensa junto al dueño/refugio usa el kit normal completo. Si no hay
+            // un arma utilizable (melee, arco con flechas o piedras), no se ataca a puño.
+            bool hasUsableKitForCurrentDefense = HasUsableCombatKit();
+            if (!hasUsableKitForCurrentDefense)
             {
                 Entity unarmedThreat = foe;
                 if (unarmedThreat == null && (damageResponse || damageResponseCombatActive))
-                    unarmedThreat = FindNearestRecentDamageThreatForDefense() ?? FindNearestHostileForDamageDefense();
+                {
+                    double unarmedDefenseRadius = followOrderMode
+                        ? FollowDefenseRadius : CombatDamageResponseRadius;
+                    unarmedThreat = FindNearestRecentDamageThreatForDefense(unarmedDefenseRadius)
+                        ?? FindNearestHostileForDamageDefense(unarmedDefenseRadius);
+                }
                 // La presencia bruta solo informa de que el radar ve hostiles; no equivale
                 // a una amenaza ejecutable ni bloquea tareas por sí misma. Solo una amenaza
                 // seleccionada/atacable o un atacante reciente de daño confirmado puede
@@ -4201,7 +4364,7 @@ namespace CompanionsMod
                     if (stormDefense)
                     {
                         // Sin arma utilizable no existe ataque seguro que ejecutar. No
-                        // abandonar al dueño ni activar Flee durante la tormenta.
+                        // abandonar el ancla segura ni activar Flee durante la tormenta.
                         if (fighting)
                         {
                             fighting = false;
@@ -4209,10 +4372,10 @@ namespace CompanionsMod
                             bowFiringTargetEntityId = 0;
                             SetHeld(null);
                             StopNav();
-                            TraceCombatTargetLost("sin arma utilizable durante la tormenta; permanezco junto al dueño");
+                            TraceCombatTargetLost("sin arma utilizable durante la tormenta; permanezco en el ancla segura");
                         }
                         if (coordinatedTaskOwner == AutonomyIntent.Combat)
-                            TaskCoordinatorComplete(AutonomyIntent.Combat, "sin arma utilizable; se mantiene protección junto al dueño");
+                            TaskCoordinatorComplete(AutonomyIntent.Combat, "sin arma utilizable; se mantiene protección en el ancla segura");
                     }
                     else
                     {
@@ -4237,15 +4400,22 @@ namespace CompanionsMod
                         if (comp?.IsHired == true && coordinatedTaskOwner == AutonomyIntent.Combat)
                             TaskCoordinatorComplete(AutonomyIntent.Combat, "no queda equipo utilizable; cedo el turno a supervivencia");
                     }
-                    // La falta de arma permite huida fuera de la tormenta, pero nunca
-                    // reactiva Flee dentro del protocolo de defensa junto al dueño.
+                    // La falta de arma permite huida en perfiles normales; Follow conserva
+                    // la proximidad al dueño, y StormSafety nunca abandona el ancla segura.
                     bool wasDamageResponse = !stormDefense
                         && (damageResponse || damageResponseCombatActive || damageResponseFleeActive);
                     damageResponseCombatActive = false;
-                    if (wasDamageResponse) damageResponseFleeActive = true;
+                    if (followOrderMode)
+                        damageResponseFleeActive = false;
+                    else if (wasDamageResponse)
+                        damageResponseFleeActive = true;
                     Say("msg-no-weapon", 600);
                     LogCd("combat-unarmed-yield", 8f,
-                        "cedo el turno de combate: no tengo arma utilizable; la supervivencia puede buscar retirada y no mantendré persecución ni golpes con los puños");
+                        stormDefense
+                            ? "no tengo arma utilizable; no golpearé con los puños ni abandonaré el ancla segura durante la protección temporal"
+                            : followOrderMode
+                                ? "no tengo arma utilizable durante Follow; no golpearé con los puños ni iniciaré huida, permaneceré junto al dueño"
+                                : "cedo el turno de combate: no tengo arma utilizable; la supervivencia puede buscar retirada y no mantendré persecución ni golpes con los puños");
                     return false;
                 }
             }
@@ -4266,7 +4436,8 @@ namespace CompanionsMod
                         ? pendingSearch.LocalRadius
                     : combatSearchGuardCenter != null
                         ? Math.Max(0d, comp?.GuardianRadius ?? 0f)
-                        : (damageResponse || damageResponseCombatActive)
+                        : followOrderMode ? FollowDefenseRadius + 2.5d
+                    : (damageResponse || damageResponseCombatActive)
                             ? CombatDamageResponseRadius
                             : recollectionDefense ? 6d : 9d;
                 bool pendingTargetWithinDetection = pendingTarget != null
@@ -4312,7 +4483,8 @@ namespace CompanionsMod
                             : combatSearchGuardCenter != null
                                 ? Math.Max(0d, comp?.GuardianRadius ?? 0f)
                                 : escort && ownerEnt != null ? 14d
-                                    : (damageResponse || damageResponseCombatActive)
+                                    : followOrderMode ? FollowDefenseRadius + 2.5d
+                                : (damageResponse || damageResponseCombatActive)
                                         ? CombatDamageResponseRadius
                                         : recollectionDefense ? 6d : 9d;
                 bool sameTargetStillValidForGrace = scanMissTarget != null
@@ -4437,10 +4609,9 @@ namespace CompanionsMod
             // mismo tick, evitando un empate de prioridad Combat/Flee.
             if (closeDefense)
             {
-                float defenseRadius = stormDefense ? (stormOwnerJoined ? 5f : 2.5f) : 6f;
-                Vec3d defenseCenter = entity.Pos.XYZ;
-                if (stormOwnerJoined && ownerEnt.Pos.XYZ.DistanceTo(foe.Pos.XYZ) <= 5d)
-                    defenseCenter = ownerEnt.Pos.XYZ;
+                float defenseRadius = stormDefense ? (stormDefenseJoined ? 5f : 2.5f) : 6f;
+                Vec3d defenseCenter = stormDefenseJoined && stormCombatAnchor != null
+                    ? stormCombatAnchor : entity.Pos.XYZ;
                 Entity[] closeHostiles = sapi.World.GetEntitiesAround(defenseCenter, defenseRadius, 5f,
                     candidate => IsHostile(candidate));
                 int closeHostileCount = 0;
@@ -4645,7 +4816,7 @@ namespace CompanionsMod
                 }
             }
 
-            if (!escort && !closeDefense && enemyOutmatchesEquipment)
+            if (!escort && !closeDefense && !followOrderMode && enemyOutmatchesEquipment)
             {
                 long retreatNowMs = sapi?.World?.ElapsedMilliseconds ?? 0L;
                 if (guardThreatRetreatUnavailableEntityId == foe.EntityId
@@ -4717,10 +4888,12 @@ namespace CompanionsMod
             // distancia corporal y sus límites verticales propios.
             float meleeSwitchDistance = flyingTarget
                 ? (flyingTargetMeleeReachable ? 2.4f : 1.8f) : GroundMeleeSwitchDistance;
-            // El estilo no cambia por fallos de estrategia: arco lejos, melee cerca.
+            // La defensa local de tormenta mantiene el mismo arsenal que el combate
+            // normal: arco/munición a distancia, piedras como alternativa y melee.
             ItemSlot bowSlot = FindBowSlot();
             ItemSlot arrowSlot = bowSlot != null ? FindArrowSlot() : null;
-            ItemSlot stoneSlot = bowSlot == null || arrowSlot == null ? FindStoneSlot() : null;
+            ItemSlot stoneSlot = (bowSlot == null || arrowSlot == null)
+                ? FindStoneSlot() : null;
             bool useStoneRanged = bowSlot?.Itemstack == null || arrowSlot?.Itemstack == null;
             bool rangedEquipmentReady = !useStoneRanged
                 ? bowSlot?.Itemstack != null && arrowSlot?.Itemstack != null
@@ -4899,7 +5072,7 @@ namespace CompanionsMod
                         // Mientras todavía regresa al dueño, no abandona ese trayecto para
                         // buscar ángulos de arco. Una vez dentro de la burbuja compartida,
                         // cualquier punto de tiro y todos sus waypoints quedan tethered a 5 m.
-                        bowPositionSearchAttempted = !(stormDefense && !stormOwnerJoined);
+                        bowPositionSearchAttempted = !(stormDefense && !stormDefenseJoined);
                         Vec3d incrementalBowStand = null;
                         bool incrementalBowIncomplete = false;
                         CombatPositionSearchStatus bowPositionStatus = bowPositionSearchAttempted
@@ -5258,8 +5431,28 @@ namespace CompanionsMod
                         + "; lo golpeo como amenaza inmediata sin cambiar el foco táctico principal");
                 }
 
-                StopNav();
-                FaceTowards(meleeAttackTarget.Pos.X, meleeAttackTarget.Pos.Z);
+                // Un stand melee que ya fue validado por A* puede quedar a unos
+                // centímetros del alcance corporal mientras el NPC sigue avanzando.
+                // Detener la ruta en cada golpe hacía que el siguiente tick volviera
+                // a solicitar el mismo tramo de uno/dos pasos, sin progreso real.
+                // Mantenerla solo cuando sigue siendo exactamente la aproximación
+                // validada del objetivo actual; los interceptores y ataques directos
+                // conservan el comportamiento anterior.
+                bool keepValidatedMeleeApproach = meleeAttackTarget == foe
+                    && approachStand != null
+                    && navigating && navTarget != null
+                    && navTarget.DistanceTo(approachStand) < 0.45d
+                    && entity.Pos.XYZ.DistanceTo(approachStand) > 0.20d;
+                if (keepValidatedMeleeApproach)
+                {
+                    LogCd("combat-melee-keep-validated-route-" + foe.EntityId, 5f,
+                        "mantengo la ruta A* hacia el stand melee validado mientras ejecuto el golpe; evitaré reiniciar la misma aproximación en cada tick");
+                }
+                else
+                {
+                    StopNav();
+                    FaceTowards(meleeAttackTarget.Pos.X, meleeAttackTarget.Pos.Z);
+                }
                 if (actionCd <= 0)
                 {
                     float dmg = 0.5f;
@@ -7198,7 +7391,8 @@ namespace CompanionsMod
                         "sin arco ni piedras utilizables; no inicio persecución melee larga fuera del perfil Guardia");
                     continue;
                 }
-                if (inBowRange && !quickRangedReady && IsGuardWorkProfile() && !flyingCandidate)
+                if (inBowRange && !quickRangedReady
+                    && IsGuardWorkProfile() && !flyingCandidate)
                 {
                     LogCd("guard-unarmed-melee-approach-" + candidate.EntityId, 8f,
                         "Guardia sin arco: enemigo dentro del radio móvil de vigilancia; busco una aproximación melee validada mediante A*");
@@ -9086,11 +9280,12 @@ namespace CompanionsMod
         bool TryFlee(float dt, Entity preferredThreat = null, bool preserveWorkState = false)
         {
             if (sleeping) return false;
-            if (temporalStormSafetyActive)
+            bool stormFleeSuppressed = temporalStormSafetyActive && !temporalStormFallbackDefenseActive;
+            if (stormFleeSuppressed)
             {
                 // Ningún caller puede convertir la protección de tormenta en una huida.
-                // El módulo StormSafety mantiene la proximidad del dueño y TryFight atiende
-                // la amenaza usando el motor de combate común.
+                // StormSafety mantiene el ancla segura (dueño, hogar, cama o posición local) y
+                // TryFight atiende la amenaza usando el motor de combate común.
                 if (fleeing)
                 {
                     CompleteSurvivalLearningObservation(DecisionLearningAction.Flee,
@@ -9130,18 +9325,18 @@ namespace CompanionsMod
             // lejos del compañero no debe disparar una huida en dirección contraria
             // al refugio. Solo se considera una amenaza realmente local al NPC.
             const double stormLocalThreatDistance = 8d;
-            if (temporalStormSafetyActive && foe != null
+            if (stormFleeSuppressed && foe != null
                 && foe.Pos.XYZ.DistanceTo(entity.Pos.XYZ) > stormLocalThreatDistance)
                 foe = null;
 
-            if (foe == null && temporalStormSafetyActive)
+            if (foe == null && stormFleeSuppressed)
             {
                 Entity owner = (sapi.World.PlayerByUid(comp.OwnerUid) as IServerPlayer)?.Entity;
                 if (owner != null && owner.Pos.Dimension == entity.Pos.Dimension
                     && entity.Pos.XYZ.DistanceTo(owner.Pos.XYZ) <= 30d)
                 {
                     Entity ownerThreat = sapi.World.GetNearestEntity(owner.Pos.XYZ, 12f, 6f,
-                        e => IsHostile(e) && (temporalStormSafetyActive || !ShouldIgnoreUndergroundHostileForWork(e)));
+                        e => IsHostile(e) && (stormFleeSuppressed || !ShouldIgnoreUndergroundHostileForWork(e)));
                     if (ownerThreat != null
                         && ownerThreat.Pos.XYZ.DistanceTo(entity.Pos.XYZ) <= stormLocalThreatDistance)
                         foe = ownerThreat;
@@ -9151,8 +9346,8 @@ namespace CompanionsMod
             {
                 foe = sapi.World.GetNearestEntity(entity.Pos.XYZ, fleeDetectionRadius,
                     recollectionDefense ? 5f : 6f,
-                    e => IsHostile(e) && (temporalStormSafetyActive || !ShouldIgnoreUndergroundHostileForWork(e)));
-                if (temporalStormSafetyActive && foe != null
+                    e => IsHostile(e) && (stormFleeSuppressed || !ShouldIgnoreUndergroundHostileForWork(e)));
+                if (stormFleeSuppressed && foe != null
                     && foe.Pos.XYZ.DistanceTo(entity.Pos.XYZ) > stormLocalThreatDistance)
                     foe = null;
             }
@@ -9165,7 +9360,7 @@ namespace CompanionsMod
 
             // El aprendizaje solo puede adelantar la detección de huida unos cuatro
             // bloques. Nunca reduce los radios originales ni altera la defensa cercana.
-            if (foe == null && !recollectionDefense && !temporalStormSafetyActive
+            if (foe == null && !recollectionDefense && !stormFleeSuppressed
                 && sapi?.World != null)
             {
                 Entity extendedThreat = sapi.World.GetNearestEntity(entity.Pos.XYZ,
@@ -9186,7 +9381,7 @@ namespace CompanionsMod
             // Si la única amenaza registrada está lejos de nosotros, cancelar la huida
             // genérica y devolver el control al protocolo de tormenta para continuar
             // la ruta hacia el dueño. No conservar el destino de superficie anterior.
-            if (temporalStormSafetyActive && foe == null)
+            if (stormFleeSuppressed && foe == null)
             {
                 fleeTimer = 0f;
                 if (fleeing)
@@ -9200,19 +9395,19 @@ namespace CompanionsMod
                 }
                 if (comp?.IsHired == true && coordinatedTaskOwner == AutonomyIntent.Flee)
                     TaskCoordinatorComplete(AutonomyIntent.Flee,
-                        "amenaza fuera del radio inmediato; reanudo el regreso al dueño durante la tormenta");
+                        "amenaza fuera del radio inmediato; reanudo el regreso al ancla segura durante la tormenta");
                 return false;
             }
-            bool localRetreatUnavailable = recollectionDefense && !temporalStormSafetyActive
+            bool localRetreatUnavailable = recollectionDefense && !stormFleeSuppressed
                 && recollectionDefenseRetreatUnavailableUntilMs > (sapi?.World?.ElapsedMilliseconds ?? 0L);
-            if (recollectionDefense && !temporalStormSafetyActive
+            if (recollectionDefense && !stormFleeSuppressed
                 && !recollectionDefenseFleeRequested && fleeTimer <= 0f
                 && !localRetreatUnavailable && ShouldFleeRecollectionDefenseThreat(foe))
             {
                 recollectionDefenseFleeRequested = true;
                 recollectionDefenseFleeHoldTimer = Math.Max(recollectionDefenseFleeHoldTimer, 2.25f);
             }
-            if (recollectionDefense && !temporalStormSafetyActive
+            if (recollectionDefense && !stormFleeSuppressed
                 && !recollectionDefenseFleeRequested && fleeTimer <= 0f)
                 foe = null; // No huir por una detección que la defensa puede asumir.
             if (foe != null) fleeThreatEntityId = foe.EntityId;
@@ -9296,7 +9491,7 @@ namespace CompanionsMod
 
             if (foe != null && (!navigating || foe.Pos.XYZ.DistanceTo(entity.Pos.XYZ) < 7))
             {
-                if (recollectionDefense && !temporalStormSafetyActive)
+                if (recollectionDefense && !stormFleeSuppressed)
                 {
                     if (!navigating || recollectionDefenseRetreatCooldown <= 0f)
                     {
@@ -9480,10 +9675,10 @@ namespace CompanionsMod
 
         void RunAwayFrom(Entity foe)
         {
-            if (temporalStormSafetyActive)
+            if (temporalStormSafetyActive && !temporalStormFallbackDefenseActive)
             {
                 LogCd("storm-runaway-suppressed", 8f,
-                    "omito la huida durante la tormenta y permanezco con el dueño; la amenaza debe resolverse con Combat");
+                    "omito la huida durante la tormenta y permanezco en el ancla segura; la amenaza debe resolverse con Combat");
                 return;
             }
 
@@ -9597,11 +9792,55 @@ namespace CompanionsMod
             // La retirada médica es anterior a la autocuración ordinaria: al cruzar
             // el 45 %, primero debe reclamar HealthRetreat y ejecutar la huida.
             // Una vez retirada, puede seguir recuperándose hasta el 80 % establecido.
-            if (!temporalStormSafetyActive && !retreating && fraction <= HealthRetreatStart)
+            bool criticalWaterEscapeHealing = comp?.IsHired == true
+                && waterEscapeActive && entity.Swimming && fraction <= HealthRetreatStart;
+            if (!temporalStormSafetyActive && !retreating && fraction <= HealthRetreatStart
+                && !criticalWaterEscapeHealing)
                 return false;
 
             return fraction < SurvivalNeedsStartFraction
-                || (!temporalStormSafetyActive && retreating && fraction < HealthRetreatResume);
+                || (!temporalStormSafetyActive && retreating && fraction < HealthRetreatResume)
+                || criticalWaterEscapeHealing;
+        }
+
+        // A modded healing item must never abort WaterEscape, StormSafety or the
+        // remainder of the survival tick. A failed medical attempt is skipped briefly;
+        // the worker and its current emergency owner remain active.
+        void TryHealSafely(string context)
+        {
+            healedItemThisTick = false;
+            if (healingExceptionRetryTimer > 0f) return;
+
+            try
+            {
+                TryHeal();
+            }
+            catch (Exception ex)
+            {
+                healingExceptionRetryTimer = 5f;
+                if (coordinatedTaskOwner == AutonomyIntent.MedicalCare)
+                {
+                    try
+                    {
+                        TaskCoordinatorComplete(AutonomyIntent.MedicalCare,
+                            "curación omitida temporalmente tras una excepción");
+                    }
+                    catch (Exception cleanupException)
+                    {
+                        Log("TASK-DIAG MEDICAL-RELEASE-FAIL: no pude liberar la curación puntual: "
+                            + cleanupException.Message);
+                    }
+                }
+
+                LogCd("healing-exception-" + (context ?? "unknown"), 5f,
+                    "omito temporalmente la acción médica que falló ("
+                    + (context ?? "contexto desconocido") + "); la IA y la tarea de supervivencia continúan: " + ex);
+                try { NotifyTaskRecoveryError(false); }
+                catch (Exception noticeException)
+                {
+                    Log("TASK-DIAG CHAT-NOTICE-FAIL: no pude avisar del fallo médico: " + noticeException.Message);
+                }
+            }
         }
 
         void TryHeal()
@@ -9657,6 +9896,7 @@ namespace CompanionsMod
                 bool claimedMedicalCare = false;
                 if (comp?.IsHired == true && !temporalStormSafetyActive
                     && coordinatedTaskOwner != AutonomyIntent.HealthRetreat
+                    && coordinatedTaskOwner != AutonomyIntent.WaterEscape
                     && coordinatedTaskOwner != AutonomyIntent.Sleep)
                 {
                     // La curación puntual no desplaza combate/huida ni emergencias, pero
@@ -9830,7 +10070,7 @@ namespace CompanionsMod
         bool TickHealthRetreat()
         {
             if (sleeping && !temporalStormSafetyActive) return false;
-            if (temporalStormSafetyActive)
+            if (temporalStormSafetyActive && !temporalStormFallbackDefenseActive)
             {
                 if (retreating)
                 {
@@ -9877,23 +10117,50 @@ namespace CompanionsMod
                 bedRetryTimer = 0;
                 if (depositing)
                 {
-                    AbortDeposit();
-                    depositing = false;
-                    depSkipped.Clear();
+                    if (!temporalStormSafetyActive)
+                    {
+                        AbortDeposit();
+                        depositing = false;
+                        depSkipped.Clear();
+                    }
+                    else if (depPhase != DepPhase.Approach)
+                    {
+                        // En el fallback se cierra cualquier tapa abierta, pero se
+                        // conserva depositing/progreso para reanudar tras la tormenta.
+                        AbortDeposit();
+                    }
                 }
-                // La retirada médica suspende, pero no destruye, el desollado pendiente.
-                // El helper conserva el mismo cadáver/progreso y solo detiene movimiento
-                // y herramienta; el coordinador lo revalidará al terminar HealthRetreat.
-                if (!SuspendSkinForPriorityInterruption("retirada médica"))
+                if (temporalStormSafetyActive)
+                {
+                    // HealthRetreat del último fallback no debe borrar el trabajo que
+                    // StormSafety mantiene suspendido para reanudarlo tras la tormenta.
+                    // También cancela el arma/objetivo de combate anterior: la curación
+                    // toma prioridad y la amenaza se vuelve a evaluar al terminar.
+                    damageResponseCombatActive = false;
+                    damageResponseFleeActive = false;
+                    CancelBowDraw();
+                    CancelStoneCharge();
+                    bowFiringStand = null;
+                    bowFiringTargetEntityId = 0L;
+                    bowFiringUsesStone = false;
+                    combatPositionSearch = null;
+                    combatTargetValidationPending = false;
+                    SetHeld(null);
+                    StopNav();
+                }
+                else if (!SuspendSkinForPriorityInterruption("retirada médica"))
                 {
                     if (job != Job.None) ResetJob();
                     else StopNav();
                 }
-                CompleteGuardInterest(false);
-                guardWaypoint = null;
-                guardWaypointInterest = null;
-                guardWaypointPause = 0;
-                guardReturning = false;
+                if (!temporalStormSafetyActive)
+                {
+                    CompleteGuardInterest(false);
+                    guardWaypoint = null;
+                    guardWaypointInterest = null;
+                    guardWaypointPause = 0;
+                    guardReturning = false;
+                }
                 healthRetreatFor = null;
                 healthRetreatStand = null;
                 healthRetreatRetry = 0;
@@ -10765,7 +11032,8 @@ namespace CompanionsMod
         /// <summary>Hay botín (no equipo, ni comida ni curas de sus ranuras) en la mochila.</summary>
         bool HasLoot()
         {
-            InventoryGeneric inv = comp.GearInventory;
+            InventoryGeneric inv = comp?.GearInventory;
+            if (inv == null) return false;
             int cap = CompanionGear.StorageCapacity(inv);
             for (int i = 0; i < cap; i++)
             {
@@ -10773,6 +11041,60 @@ namespace CompanionsMod
                 if (st != null && !CompanionGear.IsEquipmentLike(st)) return true;
             }
             return false;
+        }
+
+        bool HasStorageOverflowRequest()
+        {
+            return entity?.WatchedAttributes != null
+                && entity.WatchedAttributes.GetBool(StorageOverflowPendingAttribute, false);
+        }
+
+        /// <summary>
+        /// La marca solo permanece mientras exista botín en la mochila. Si el jugador
+        /// vacía manualmente el inventario, se limpia para que Deposit pueda liberarse.
+        /// Si GearInventory aún no está inicializado durante la carga, conservamos la
+        /// marca hasta que la primera lectura válida pueda comprobarlo.
+        /// </summary>
+        bool HasStorageOverflowPending()
+        {
+            if (!HasStorageOverflowRequest()) return false;
+            if (comp?.GearInventory == null) return true;
+            if (HasLoot()) return true;
+            SetStorageOverflowPending(false);
+            return false;
+        }
+
+        void SetStorageOverflowPending(bool pending)
+        {
+            if (entity?.WatchedAttributes == null) return;
+            bool current = entity.WatchedAttributes.GetBool(StorageOverflowPendingAttribute, false);
+            if (current == pending) return;
+            entity.WatchedAttributes.SetBool(StorageOverflowPendingAttribute, pending);
+            entity.WatchedAttributes.MarkPathDirty(StorageOverflowPendingAttribute);
+        }
+
+        void RegisterStorageOverflowIfNeeded(int leftoverCount)
+        {
+            if (leftoverCount <= 0 || comp == null || !comp.IsHired || !HasLoot()) return;
+            bool wasPending = HasStorageOverflowRequest();
+            SetStorageOverflowPending(true);
+            if (!wasPending)
+            {
+                // Un intento anterior del mismo cofre no debe retrasar una carga nueva
+                // que acaba de desbordarse en una pila concreta.
+                depositBlockedUntil = 0f;
+                autoDepositTimer = 0f;
+            }
+            LogCd("storage-overflow-detected", 10f,
+                "desbordamiento real detectado al insertar una pila; queda botín dentro de la mochila; libresEquivalentes="
+                + FreeStorageSlots().ToString("0.00") + "; cofreAsignado=" + (comp.StoragePos != null));
+            if (!wasPending)
+            {
+                if (comp.StoragePos == null) Say("msg-bag-full", 120);
+                else LogCd("storage-overflow-assigned-chest", 10f,
+                    "la pila excedente quedó en el suelo; el botín ya guardado se descargará en el cofre asignado "
+                    + comp.StoragePos + "; no se solicita reasignación");
+            }
         }
 
         // El contenedor asignado es el único destino. Los rechazos se registran para
@@ -11243,6 +11565,24 @@ namespace CompanionsMod
         void DoDeposit()
         {
             if (!TaskCoordinatorRequireOwner(AutonomyIntent.Deposit, "DoDeposit")) return;
+            // Si el jugador vació la mochila durante la aproximación/transferencia,
+            // cerrar ahora el inventario abierto y terminar la sesión sin volver a
+            // abrir un cofre vacío ni conservar una ruta logística zombi.
+            if (!HasLoot())
+            {
+                CloseLid();
+                depPhase = DepPhase.Approach;
+                depTimer = 0f;
+                depositing = false;
+                deliveringToOwner = false;
+                depositFor = null;
+                depositStand = null;
+                depositApproachPath = null;
+                depositApproachOrigin = null;
+                depSkipped.Clear();
+                SetStorageOverflowPending(false);
+                return;
+            }
             BlockPos chest = comp.StoragePos;
             if (chest == null) { depositing = false; return; }
 
@@ -11553,6 +11893,7 @@ namespace CompanionsMod
             autoDepositTimer = AutoDepositInterval;
             int remainingLoot = CountLoot();
             Log("depósito finalizado; quedan " + remainingLoot + " objetos de botín en el inventario");
+            if (remainingLoot <= 0) SetStorageOverflowPending(false);
             if (remainingLoot <= 0 && plantWorkCompletionDepositPending)
             {
                 CompletePlantWorkCompletionAfterDeposit();
@@ -12673,6 +13014,11 @@ namespace CompanionsMod
                 rest.StackSize -= n;
                 slot.MarkDirty();
             }
+
+            // Punto único de registro: AddCarry() y CollectNearbyItems() convergen aquí.
+            // El sobrante conserva el comportamiento de su llamador (quedarse en el suelo
+            // o permanecer como EntityItem); nunca se destruye ni se duplica.
+            RegisterStorageOverflowIfNeeded(rest.StackSize);
             return rest.StackSize;
         }
 
@@ -12684,12 +13030,26 @@ namespace CompanionsMod
         /// <summary>Botín nuevo: lo que no cabe se deja en el suelo junto a él (nunca se vacía lo que ya lleva).</summary>
         void AddCarry(ItemStack stack)
         {
+            if (stack == null || stack.StackSize <= 0) return;
+            // Después del primer overflow no añadir más producción en este tick (por
+            // ejemplo, más drops de una guadañada o de un cadáver con varias pilas).
+            // Todo el excedente sigue existiendo como entidad en el mundo.
+            if (HasStorageOverflowPending())
+            {
+                sapi.World.SpawnItemEntity(stack.Clone(), entity.Pos.XYZ);
+                return;
+            }
+
             int left = AddToBag(stack);
             if (left <= 0) return;
             ItemStack rest = stack.Clone();
             rest.StackSize = left;
             sapi.World.SpawnItemEntity(rest, entity.Pos.XYZ);
-            Say("msg-bag-full", 120);
+            // Si no se pudo insertar ni una unidad (por ejemplo, mochila sin
+            // capacidad de botín), no existe carga que depositar y por tanto no se
+            // crea la marca persistente. Se conserva el aviso local de falta de sitio.
+            if (comp?.StoragePos == null && !HasStorageOverflowRequest())
+                Say("msg-bag-full", 120);
         }
 
         // =====================================================================
@@ -12922,9 +13282,24 @@ namespace CompanionsMod
             ItemSlot combatShield = shieldMode ? FindCombatShieldSlot() : null;
             if (shieldMode && combatShield == null && !combatShieldMissingWarned)
             {
-                Say("msg-no-shield", 900f);
-                combatShieldMissingWarned = true;
-                Log("combate defensivo sin escudo: continúo con el arma normal; el escudo es opcional");
+                // No marcar el aviso como entregado si el dueño está desconectado.
+                // Si ya existe cooldown, corresponde a una entrega anterior correcta.
+                bool delivered = TrySay("msg-no-shield", 900f);
+                if (delivered)
+                {
+                    combatShieldMissingWarned = true;
+                    Log("combate defensivo sin escudo: continúo con el arma normal; el escudo es opcional");
+                }
+                else if (notifyCd.TryGetValue("msg-no-shield", out float shieldNoticeCooldown)
+                    && shieldNoticeCooldown > 0f)
+                {
+                    combatShieldMissingWarned = true; // El aviso ya se había entregado dentro del cooldown.
+                }
+                else
+                {
+                    LogCd("offhand-shield-notice-pending", 30f,
+                        "aviso de escudo pendiente: se enviará cuando el dueño esté disponible");
+                }
             }
             else if (!shieldMode)
             {
@@ -13384,6 +13759,20 @@ namespace CompanionsMod
                 // La entrega es una submodalidad logística. Si su ruta falla, no dejar
                 // que la recuperación genérica borre el trabajo suspendido del perfil.
                 SwitchOwnerDeliveryToChest("falló la navegación durante la entrega al propietario");
+                return;
+            }
+
+            // El regreso al punto guardado tras una huida no es un objetivo de
+            // HarvestGrass. Si A* falla, no dejar que el ResetJob genérico lo borre
+            // ni que el trabajador siga reclamando la misma coordenada eternamente.
+            if (grassWorkReturnAfterFlee != null
+                && comp?.IsHired == true && comp.Role == CompanionRole.Harvester
+                && comp.Order == CompanionOrder.Work
+                && !depositing && !fighting && !fleeing && !retreating
+                && !hungerBlocked && !bedTrip && !waterEscapeActive
+                && !temporalStormSafetyActive)
+            {
+                RegisterGrassWorkReturnNavigationFailure("A* informó que no pudo completar el regreso");
                 return;
             }
 
